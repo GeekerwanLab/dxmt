@@ -7,6 +7,7 @@
 #include "dxmt_command_list.hpp"
 #include "dxmt_context.hpp"
 #include "dxmt_occlusion_query.hpp"
+#include "dxmt_opt_policy.hpp"
 #include "dxmt_resource_initializer.hpp"
 #include "dxmt_ring_bump_allocator.hpp"
 #include "dxmt_statistics.hpp"
@@ -99,6 +100,7 @@ constexpr uint32_t kCommandChunkCount = 32;
 struct PerfCounters {
   std::atomic<uint64_t> map_wait_ns{0}, map_waits{0}, map_waits_unsubmitted{0};
   std::atomic<uint64_t> polls_event{0}, polls_other{0};
+  std::atomic<uint64_t> polls_parked{0}, park_ns{0};   /* madeira-bcd d11-query-park-v1: D3D11 event-query parking */
   std::atomic<uint64_t> draws{0}, draws_tess{0}, draws_gs{0};
   std::atomic<uint64_t> decode_ns{0}, refill_ns{0};   /* BC work on the game thread */
   std::atomic<uint64_t> refill_worker_ns{0}, refill_queued{0}, refill_applied{0}, refill_stale{0},
@@ -201,12 +203,21 @@ private:
   uint32_t EncodingThread();
 
   uint32_t WaitForFinishThread();
-  void AccountGpuTime(obj_handle_t cmdbuf, uint64_t frame);   /* ml1254 */
+  void AccountGpuTime(obj_handle_t cmdbuf, uint64_t seq_id, uint64_t frame, bool device_error);   /* ml1254 */
+  void RefreshRingHeadroom(bool force);
+  void PollMemoryPressure(bool force);
+  void TrimMemory(opt::MemoryPressureTier tier);
+  std::atomic<uint8_t> last_pressure_tier_{0};
+  std::atomic<bool> pending_cpu_cmd_trim_{false};
+  std::atomic<uint64_t> pressure_poll_ticks_{0};
   struct {
     uint64_t window_frame = ~0ull;
     double window_start = 0.0, last_end = 0.0, busy = 0.0;
     uint64_t cmdbufs = 0;
   } perf_;   /* ml1254: finish thread only */
+  dxmt::mutex timestamp_mutex_;
+  opt::GpuTimestampTracker timestamp_tracker_;
+  uint64_t ring_headroom_poll_ticks_ = 0;
 
   std::atomic_uint64_t ready_for_encode = 1; // we start from 1, so 0 is always coherent
   std::atomic_uint64_t ready_for_commit = 1;
@@ -259,6 +270,11 @@ public:
   }
 
   void MarkDeviceError();
+
+  static bool RealTimestampsEnabled();
+  bool QueryChunkTimestampNs(uint64_t seq_id, opt::TimestampSamplePoint point, uint64_t &out_ns);
+  opt::TimestampDisjointResult QueryTimestampDisjoint(uint64_t begin_seq_id, uint64_t end_seq_id);
+  uint64_t LatestGpuTimestampNs();
 
   ~CommandQueue();
 
@@ -326,6 +342,7 @@ public:
       statistics.at(frame_count).present_lantency_interval += (t1 - t0);
     }
     statistics.at(frame_count).latency = max_latency_;
+    PollMemoryPressure(false);
   }
 
   uint32_t GetMaxLatency() { return max_latency_; }
@@ -379,6 +396,12 @@ public:
     return {block.buffer, offset};
   }
 
+  std::tuple<WMT::Buffer, uint64_t, void *>
+  AllocateStagingBufferMapped(size_t size, size_t alignment) {
+    auto [block, offset] = staging_allocator.allocate(ready_for_encode, cpu_coherent.signaledValue(), size, alignment);
+    return {block.buffer, offset, block.cpu_mapping};
+  }
+
   std::pair<WMT::Buffer, uint64_t>
   AllocateTempBuffer(uint64_t seq, size_t size, size_t alignment) {
     auto [block, offset] = copy_temp_allocator.allocate(seq, cpu_coherent.signaledValue(), size, alignment);
@@ -414,6 +437,12 @@ public:
   }
 
   void Retain(uint64_t seq, Allocation *allocation);
+  opt::MemoryPressureTier CurrentPressureTier() const {
+    return opt::ClampMemoryPressureTier(last_pressure_tier_.load(std::memory_order_relaxed));
+  }
+  static void SetStagingBudgetBytes(uint64_t bytes);
+  static uint64_t StagingBudgetBytes();
+  static void SetRefillTrimCallback(void (*cb)(uint8_t tier));
 };
 
 } // namespace dxmt

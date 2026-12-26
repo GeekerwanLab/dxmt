@@ -5,6 +5,8 @@
 #include "thread.hpp"
 #include "util_math.hpp"
 #include "util_madeira_switch.hpp"
+#include "dxmt_opt_policy.hpp"
+#include <atomic>
 #include <cassert>
 #include <mutex>
 #include <queue>
@@ -74,9 +76,70 @@ madeiraSmallRingsHere() {
   return here;
 }
 
+inline std::atomic<uint8_t> &
+madeiraRingMemoryTierState() {
+  static std::atomic<uint8_t> tier{static_cast<uint8_t>(opt::RingMemoryTier::High)};
+  return tier;
+}
+
+inline bool
+madeiraAdaptiveRingsEnabled() {
+#ifdef DXMT_IOS
+  static const bool enabled = [] {
+    const std::string v = env::getEnvVar("DXMT_ADAPTIVE_RINGS");
+    if (v == "0" || v == "false" || v == "off")
+      return false;
+    return true;
+  }();
+  return enabled;
+#else
+  return false;
+#endif
+}
+
+inline opt::RingMemoryTier
+madeiraCurrentRingMemoryTier() {
+  return static_cast<opt::RingMemoryTier>(madeiraRingMemoryTierState().load(std::memory_order_relaxed));
+}
+
+inline opt::RingMemoryTier
+madeiraUpdateRingHeadroomMB(int64_t headroom_mb) {
+  auto &state = madeiraRingMemoryTierState();
+  const auto cur = static_cast<opt::RingMemoryTier>(state.load(std::memory_order_relaxed));
+  const auto next = opt::NextRingMemoryTier(cur, headroom_mb);
+  if (next != cur) {
+    state.store(static_cast<uint8_t>(next), std::memory_order_relaxed);
+    constexpr bool is_ios_64bit =
+#if defined(DXMT_IOS) && !defined(__i386__)
+        true;
+#else
+        false;
+#endif
+    Logger::info(str::format(
+        "[adaptive-rings] headroom=", headroom_mb, " MB -> tier=", unsigned(next), " block_cap=",
+        opt::EffectiveRingBlockSize(kStagingBlockSize, next, false, true, is_ios_64bit) >> 20,
+        " MB lifetime=", opt::EffectiveRingBlockLifetime(next, true)
+    ));
+  }
+  return next;
+}
+
 inline size_t
 madeiraRingBlockSize(size_t natural) {
-  return natural > kMadeiraSmallRingBlockSize && madeiraSmallRingsHere() ? kMadeiraSmallRingBlockSize : natural;
+  constexpr bool is_ios_64bit =
+#if defined(DXMT_IOS) && !defined(__i386__)
+      true;
+#else
+      false;
+#endif
+  return opt::EffectiveRingBlockSize(
+      natural, madeiraCurrentRingMemoryTier(), madeiraSmallRingsHere(), madeiraAdaptiveRingsEnabled(), is_ios_64bit
+  );
+}
+
+inline size_t
+madeiraRingBlockLifetime() {
+  return opt::EffectiveRingBlockLifetime(madeiraCurrentRingMemoryTier(), madeiraAdaptiveRingsEnabled());
 }
 
 // DXMT_RING_OVERSIZE_REUSE is a Madeira switch (util_madeira_switch.hpp): on
@@ -164,6 +227,7 @@ public:
   allocate(uint64_t seq_id, uint64_t coherent_id, size_t size, size_t alignment);
 
   void free_blocks(uint64_t coherent_id);
+  void trim_blocks(uint64_t coherent_id, opt::MemoryPressureTier pressure);
 
   /* DXMT_CMDLIST_KEEP_BLOCK: free_blocks(~0) for a ring whose every pointer is
    * dead (a recycled command list), except that the first block survives, emptied,
@@ -288,6 +352,7 @@ public:
     WMT::Reference<WMT::Buffer> buffer;
     uint64_t gpu_address;
     void *mapped_address;
+    void *cpu_mapping = nullptr; // non-owning CPU pointer for direct local-iOS shared staging memcpy
 
     ~Block() {
       mem_census_sub(census_owner, census_bytes);          /* ml677 */
@@ -303,6 +368,7 @@ public:
        * Member destruction would release `buffer` AFTER this body runs, which
        * is exactly the wrong order, so release it explicitly first. */
       buffer = nullptr;
+      cpu_mapping = nullptr;
       if (mapped_address) {
         free(mapped_address);
         mapped_address = nullptr;
@@ -318,10 +384,12 @@ public:
       buffer = std::move(move.buffer);
       gpu_address = move.gpu_address;
       mapped_address = move.mapped_address;
+      cpu_mapping = move.cpu_mapping;
       census_bytes = move.census_bytes;                    /* ml677: move the debt too */
       census_owner = move.census_owner;
       move.census_bytes = 0;
       move.mapped_address = nullptr;
+      move.cpu_mapping = nullptr;
     };
   };
 
@@ -358,6 +426,24 @@ public:
     info.length = block_size;
     block.buffer = device_.newBuffer(info);
     block.gpu_address = info.gpu_address;
+    {
+      constexpr bool is_ios =
+#ifdef DXMT_IOS
+          true;
+#else
+          false;
+#endif
+      static const bool is_remote = !env::getEnvVar("DXMT_REMOTE_METAL").empty();
+      static const bool direct_enabled = [] {
+        const std::string v = env::getEnvVar("DXMT_OPT_DIRECT_BUFFER_UPDATE");
+        if (v == "0" || v == "false" || v == "off")
+          return false;
+        return true;
+      }();
+      void *raw_map = placed ? block.mapped_address : info.memory.get_accessible_or_null();
+      block.cpu_mapping =
+          opt::CanDirectSharedStagingCopy(is_ios, is_remote, direct_enabled, raw_map != nullptr) ? raw_map : nullptr;
+    }
     block.census_bytes = block_size;                       /* ml677 */
     block.census_owner = census_owner_;
     mem_census_add(census_owner_, block_size);
@@ -428,13 +514,16 @@ template <typename Allocator, size_t BlockSize, class mutex>
 void
 RingBumpState<Allocator, BlockSize, mutex>::free_blocks(uint64_t coherent_id) {
   std::lock_guard<mutex> lock(mutex_);
+  const size_t lifetime = madeiraRingBlockLifetime();
+  const size_t target_block_size = ring_block_size();
+  const bool keep_oversize = opt::AllowReusableOversize(madeiraCurrentRingMemoryTier(), madeiraAdaptiveRingsEnabled());
   while (!fifo.empty()) {
     auto &front = fifo.front();
     if (front.last_used_seq_id > coherent_id)
       break;
-    auto expired = (coherent_id - front.last_used_seq_id) > kStagingBlockLifetime ||
-                   front.inc_time_to_live > kStagingBlockLifetime || coherent_id == -1ull;
-    auto adhoc = front.total_size != ring_block_size() && !front.reusable_oversize;
+    auto expired = (coherent_id - front.last_used_seq_id) > lifetime ||
+                   front.inc_time_to_live > lifetime || coherent_id == -1ull;
+    auto adhoc = front.total_size != target_block_size && (!front.reusable_oversize || !keep_oversize);
     if (expired || adhoc) {
       // can be deallocated
       if (front.reusable_oversize) --reusable_oversize_blocks_;
@@ -443,6 +532,22 @@ RingBumpState<Allocator, BlockSize, mutex>::free_blocks(uint64_t coherent_id) {
     }
     front.inc_time_to_live++;
     break;
+  }
+};
+
+template <typename Allocator, size_t BlockSize, class mutex>
+void
+RingBumpState<Allocator, BlockSize, mutex>::trim_blocks(uint64_t coherent_id, opt::MemoryPressureTier pressure) {
+  if (pressure < opt::MemoryPressureTier::Warn)
+    return;
+  std::lock_guard<mutex> lock(mutex_);
+  while (!fifo.empty()) {
+    auto &front = fifo.front();
+    if (!opt::ShouldEvictRingBlockOnTrim(front.last_used_seq_id, coherent_id, pressure))
+      break;
+    if (front.reusable_oversize)
+      --reusable_oversize_blocks_;
+    fifo.pop();
   }
 };
 
@@ -481,7 +586,9 @@ RingBumpState<Allocator, BlockSize, mutex>::allocate_or_reuse_block(
   // Repeated image uploads just above the normal block size otherwise create
   // and destroy a Metal buffer every frame. Retain at most two modest oversize
   // blocks per ring, with the same completion checks and expiry as normal ones.
-  const bool reusable_oversize = ringOversizeReuseEnabled() && block_size > ring_block_size() &&
+  const bool allow_oversize =
+      opt::AllowReusableOversize(madeiraCurrentRingMemoryTier(), madeiraAdaptiveRingsEnabled());
+  const bool reusable_oversize = allow_oversize && ringOversizeReuseEnabled() && block_size > ring_block_size() &&
       block_size <= 16u * 1024u * 1024u && reusable_oversize_blocks_ < 2;
   if (reusable_oversize) ++reusable_oversize_blocks_;
   fifo.push({

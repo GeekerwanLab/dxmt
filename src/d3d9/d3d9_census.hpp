@@ -147,6 +147,25 @@ void frame(unsigned code);
 void shaderConstF(unsigned vec4_count);
 void lockBytes(unsigned size_bytes); /* 0 means "to the end of the buffer" */
 
+/* madeira-bcd: DXMT_D9_IB_RANGE (round 624). What the dynamic buffer refreshes cost, on a "buffer refresh per frame" line of the
+ * summary: a vertex buffer's whole mirror, an index buffer's whole mirror, an index buffer's range (the default; not with =0) into the
+ * current generation or after a rename, and a range draw whose bytes were already stored. Relaxed counters: a refresh is a copy,
+ * one add beside it is not measurable. */
+enum : unsigned {
+  kRefreshVbWhole = 0,
+  kRefreshIbWhole = 1,
+  kRefreshIbRange = 2,
+  kRefreshIbRangeRenamed = 3,
+  kRefreshIbRangeSkip = 4,
+  /* madeira-bcd: DXMT_D9_VB_RANGE (Resident Evil 4, B1TDSR): a vertex buffer's range (only with DXMT_D9_VB_RANGE=1) into the current
+   * generation or after a rename, and a range draw whose bytes were already stored. */
+  kRefreshVbRange = 5,
+  kRefreshVbRangeRenamed = 6,
+  kRefreshVbRangeSkip = 7,
+  kRefreshKinds = 8
+};
+void bufferRefresh(unsigned kind, uint64_t bytes);
+
 /* MADEIRA: the query-poll instrument, reported on its own [d3d9-query] line
  * beside the census summary (same window, same frame clock).
  *
@@ -181,10 +200,20 @@ void lockBytes(unsigned size_bytes); /* 0 means "to the end of the buffer" */
 uint64_t bcDecodeClockNs();
 void bcDecode(bool is_base_level, uint64_t in_bytes, uint64_t out_bytes, uint64_t ns);
 
+/* madeira-bcd d9-texfmt-v1 (round 624; tools/patch-dxmt-d9-texfmt-log.py): a texture of kind 0 (2D), 1 (cube) or 2 (volume) was
+ * asked for with this format, pool and usage and lowered to this Metal pixel format (0: none, the create fails). [d3d9-tex-fmt]
+ * the first time a (kind, format, pool, usage) is seen and at its 100th and 1000th creation, 40 lines at most. */
+void textureFormat(unsigned kind, unsigned format, unsigned pool, unsigned usage, unsigned metal, unsigned width, unsigned height,
+                   unsigned depth, unsigned levels);
 void queryIssued();                   /* Issue(D3DISSUE_END) on EVENT/OCCLUSION */
 void queryFlushed();                  /* GetData committed the issuing chunk  */
 void queryPoll(bool complete, bool parked);
 void queryCompleted(uint64_t issue_to_complete_ns, uint32_t polls);
+/* madeira-bcd d3d9-query-park-v1 (round 624, Far Cry 2; tools/patch-dxmt-d3d9-query-park.py): with MADEIRA_FRAME_STATS on, the
+ * time GetData spent parked on the GPU fence and the spread of issue-to-complete, on a third [d3d9-query] line. queryParkClock()
+ * says whether to time the park (read once); queryParkedNs adds one park's duration. */
+bool queryParkClock();
+void queryParkedNs(uint64_t ns);
 
 /* MADEIRA [d3d9-last]: the last-call ring.
  *

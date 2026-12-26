@@ -11,6 +11,7 @@
 #include <TargetConditionals.h>
 #if TARGET_OS_IOS
 #import <UIKit/UIKit.h>
+#include "../../../../iDeckMedia/DeckHDRLayer.h"
 /* iOS lacks CGDirectDisplay: provide minimal stubs for single-display use. */
 typedef uint32_t CGDirectDisplayID;
 #define kCGNullDirectDisplay ((CGDirectDisplayID)0)
@@ -45,6 +46,9 @@ extern kern_return_t bootstrap_look_up(mach_port_t bp, const char *service_name,
 #define WINEMETAL_API
 #include "../winemetal_thunks.h"
 #include "../airconv_thunks.h"
+#define DECK_MTL4_ENABLE_WMT_TRANSLATOR 1
+#define DECK_MTL4_ENABLE_METALFX 1
+#include "DeckMetal4Backend.h"
 
 /* iOS-Madeira 2026-05-22 draw-call telemetry. Defined further down with
  * the present counter; forward-declared here so the draw command cases
@@ -93,6 +97,9 @@ extern void ios_frame_game_tick(void);
 extern void ios_frame_encode_present(int skipped);
 extern void ios_frame_drawable_wait(unsigned long long ns);
 extern void ios_frame_gpu(unsigned long long gpu_ns, unsigned long long inflight);
+/* madeira-bcd: [frame] GPU timeline (tools/patch-winemetal-gpu-span.py): the
+ * buffer's GPUStartTime/GPUEndTime, whose union is the GPU's busy time. */
+extern void ios_frame_gpu_span(double start_s, double end_s);
 extern void ios_frame_note_display(int panel_hz, int intent_hz, int mode);
 extern void ios_frame_limiter(unsigned long long ns);
 
@@ -523,6 +530,18 @@ _MTLCommandQueue_commandBuffer(void *obj) {
     wmtr_pool_push(params->ret);   /* ml820: autoreleased natively */
     return STATUS_SUCCESS;
   }
+  {   /* madeira-bcd: DXMT fault info -- env.MADEIRA_DXMT_FAULT_INFO = 1 creates
+       * command buffers with encoder execution status, so a GPU fault or hang
+       * names its encoder (tools/patch-dxmt-d3d11-fault-info.py). */
+    const char *fi = getenv("MADEIRA_DXMT_FAULT_INFO");
+    if (fi && fi[0] == '1') {
+      MTLCommandBufferDescriptor *desc = [MTLCommandBufferDescriptor new];
+      desc.errorOptions = MTLCommandBufferErrorOptionEncoderExecutionStatus;
+      params->ret = (obj_handle_t)[(id<MTLCommandQueue>)params->handle commandBufferWithDescriptor:desc];
+      [desc release];
+      return STATUS_SUCCESS;
+    }
+  }
   params->ret = (obj_handle_t)[(id<MTLCommandQueue>)params->handle commandBuffer];
   return STATUS_SUCCESS;
 }
@@ -532,13 +551,19 @@ _MTLCommandQueue_commandBuffer(void *obj) {
  * the part of its GPUStartTime..GPUEndTime not already covered by an earlier
  * buffer (the union, as DXMT's [gpu-perf] counts it). Off, nothing is attached.
  * Command buffers committed through the remote path (wmtr) are not counted. */
+static _Atomic uint64_t g_fgl_busy_ns;   /* madeira-bcd: frame generation, live control: the meter's busy time, readable without its lock */
+/* madeira-bcd: present-fx (tools/patch-winemetal-present-fx.py): presents noted on a command buffer and not yet made */
+static _Atomic int g_pfx_pending;
+static void madeira_pfx_after_commit(id<MTLCommandBuffer> cb);
 static _Atomic int g_madeira_gpu_meter;
 static os_unfair_lock g_gpu_meter_lock = OS_UNFAIR_LOCK_INIT;
 static double g_gpu_meter_busy_s, g_gpu_meter_last_end;
 static _Atomic uint64_t g_gpu_meter_cmdbufs;
 
 void madeira_gpu_meter_enable(int on) {
-  atomic_store_explicit(&g_madeira_gpu_meter, on ? 1 : 0, memory_order_relaxed);
+  /* madeira-bcd: frame generation, live control: bit 0 is the overlay's, bit 1 the frame generation guard's */
+  if (on) atomic_fetch_or_explicit(&g_madeira_gpu_meter, 1, memory_order_relaxed);
+  else atomic_fetch_and_explicit(&g_madeira_gpu_meter, ~1, memory_order_relaxed);
 }
 
 /* Busy seconds so far and command buffers counted; both only grow. */
@@ -566,10 +591,850 @@ static void madeira_gpu_meter_attach(id<MTLCommandBuffer> cmdbuf) {
       g_gpu_meter_busy_s += end - start;
     if (end > g_gpu_meter_last_end)
       g_gpu_meter_last_end = end;
+    atomic_store_explicit(&g_fgl_busy_ns, (uint64_t)(g_gpu_meter_busy_s * 1e9), memory_order_relaxed);   /* madeira-bcd: frame generation, live control */
     os_unfair_lock_unlock(&g_gpu_meter_lock);
     atomic_fetch_add_explicit(&g_gpu_meter_cmdbufs, 1, memory_order_relaxed);
   }];
 }
+
+/* madeira-bcd: gpu trace (tools/patch-winemetal-gpu-trace.py) -- opt-in GPU
+ * frame trace, float-target value dumps and the MADEIRA_RP_LOAD experiment. */
+#include <math.h>
+#include <pthread.h>
+#include <stdarg.h>
+#include <time.h>
+static pthread_mutex_t madeira_gt_lock = PTHREAD_MUTEX_INITIALIZER;
+static int madeira_gt_mode = -1;            /* -1 unread, 0 off, 1 on */
+static double madeira_gt_start = 0, madeira_gt_every = 2.0;
+static int madeira_gt_full_left = 3, madeira_gt_small_left = 450;
+static double madeira_gt_t0, madeira_gt_next_full, madeira_gt_next_small;
+static obj_handle_t madeira_gt_present_cb;
+static volatile int madeira_gt_tracing;
+static unsigned madeira_gt_frame, madeira_gt_lines;
+/* madeira-bcd gpu-stall-v1 (round 624, Just Cause 3; tools/patch-winemetal-gpu-stall.py): MADEIRA_GPU_TRACE=slow=<ms>,... starts the
+ * frame trace after 3 presents in a row more than <ms> apart instead of at a time. */
+static double madeira_gt_slow_ms, madeira_gt_last_present;
+static int madeira_gt_slow_run;
+
+static int madeira_gt_on(void) {
+  if (madeira_gt_mode < 0) {
+    const char *e = getenv("MADEIRA_GPU_TRACE");
+    double t = 0, s = 2.0;
+    int n = 3;
+    if (e && *e) {
+      if (!strncmp(e, "slow=", 5))   /* madeira-bcd gpu-stall-v1: a slow frame starts the trace */
+        madeira_gt_slow_ms = atof(e + 5) > 0 ? atof(e + 5) : 0;
+      else
+        t = atof(e);
+      const char *c = strchr(e, ',');
+      if (c) {
+        s = atof(c + 1);
+        c = strchr(c + 1, ',');
+        if (c) n = atoi(c + 1);
+      }
+    }
+    if (s < 0.25) s = 0.25;
+    if (n < 0) n = 0;
+    madeira_gt_start = t;
+    madeira_gt_every = s;
+    madeira_gt_full_left = n;
+    madeira_gt_small_left = (int)(900.0 / s);
+    madeira_gt_mode = (t > 0 || madeira_gt_slow_ms > 0) ? 1 : 0;
+    if (madeira_gt_mode && madeira_gt_slow_ms > 0)
+      fprintf(stderr, "[gpu-trace] madeira-bcd on: frame traces after 3 presents in a row more than %.0f ms apart (%d, 60 s apart), "
+                      "value dumps every %.2f s from the first such trace (MADEIRA_GPU_TRACE=slow=...)\n", madeira_gt_slow_ms, n, s);
+    else if (madeira_gt_mode)
+      fprintf(stderr, "[gpu-trace] madeira-bcd on: frame traces from %.0f s after the first frame (%d, 60 s apart), "
+                      "value dumps every %.2f s (MADEIRA_GPU_TRACE)\n", t, n, s);
+  }
+  return madeira_gt_mode;
+}
+
+static int madeira_rp_load_on(void) {
+  static int mode = -1;
+  if (mode < 0) {
+    const char *e = getenv("MADEIRA_RP_LOAD");
+    mode = e && e[0] == '1';
+    if (mode)
+      fprintf(stderr, "[rp-load] madeira-bcd render passes: DontCare load/store -> Load/Store (MADEIRA_RP_LOAD=1)\n");
+  }
+  return mode;
+}
+
+/* MADEIRA_BORDER=black: samplers DXMT created with the white border (its
+ * stand-in for D3D border colors Metal cannot express -- God of War's
+ * (32,32,32,32) -- become white) get a transparent black border instead. An
+ * A/B of out-of-range border sampling, 1.0 vs 0.0; the D3D value 32 needs the
+ * PE d3d11.dll. */
+static int madeira_border_black(void) {
+  static int mode = -1;
+  if (mode < 0) {
+    const char *e = getenv("MADEIRA_BORDER");
+    mode = e && !strcmp(e, "black");
+    if (mode)
+      fprintf(stderr, "[border] madeira-bcd white sampler borders -> transparent black (MADEIRA_BORDER=black)\n");
+  }
+  return mode;
+}
+
+static void madeira_note_border_sampler(const struct WMTSamplerInfo *info, MTLSamplerDescriptor *d) {
+  static unsigned n;
+  /* DXMT creates every sampler twice: the D3D one, then a cube variant with
+   * the same filters and all-border (linear) or all-edge addressing. */
+  static _Thread_local struct WMTSamplerInfo prev;
+  static _Thread_local int have_prev;
+  int all_border = info->s_address_mode == WMTSamplerAddressModeClampToBorderColor &&
+                   info->t_address_mode == WMTSamplerAddressModeClampToBorderColor &&
+                   info->r_address_mode == WMTSamplerAddressModeClampToBorderColor;
+  int prev_all_border = prev.s_address_mode == WMTSamplerAddressModeClampToBorderColor &&
+                        prev.t_address_mode == WMTSamplerAddressModeClampToBorderColor &&
+                        prev.r_address_mode == WMTSamplerAddressModeClampToBorderColor;
+  int cube_variant = have_prev && all_border && !prev_all_border && prev.min_filter == info->min_filter &&
+                     prev.mag_filter == info->mag_filter && prev.mip_filter == info->mip_filter &&
+                     prev.compare_function == info->compare_function;
+  prev = *info;
+  have_prev = 1;
+  if (info->border_color != WMTSamplerBorderColorOpaqueWhite) return;
+  if (info->s_address_mode != WMTSamplerAddressModeClampToBorderColor &&
+      info->t_address_mode != WMTSamplerAddressModeClampToBorderColor &&
+      info->r_address_mode != WMTSamplerAddressModeClampToBorderColor)
+    return;
+  if (madeira_border_black()) d.borderColor = MTLSamplerBorderColorTransparentBlack;
+  if (cube_variant) return;
+  if (++n <= 8 || (n & 255) == 0)
+    fprintf(stderr, "[border] madeira-bcd white-border sampler #%u: address %u/%u/%u min/mag/mip %u/%u/%u compare %u%s\n",
+            n, (unsigned)info->s_address_mode, (unsigned)info->t_address_mode, (unsigned)info->r_address_mode,
+            (unsigned)info->min_filter, (unsigned)info->mag_filter, (unsigned)info->mip_filter,
+            (unsigned)info->compare_function, madeira_border_black() ? " -> black" : "");
+}
+
+static double madeira_gt_now(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return ts.tv_sec + ts.tv_nsec / 1e9;
+}
+
+static unsigned long madeira_gt_id(id obj) {
+  return ((unsigned long)(uintptr_t)obj >> 4) & 0xfffff;
+}
+
+/* Metal function name per pipeline state (compute: shader_<sha8>, render: the
+ * fragment function, ps_<sha8>_<variant>). */
+#define MADEIRA_GT_PSO_CAP 65536u
+struct madeira_gt_pso { uint64_t pso; char name[24]; };
+static struct madeira_gt_pso *madeira_gt_psos;
+
+static void madeira_gt_note_pso(obj_handle_t pso, obj_handle_t fn) {
+  if (!madeira_gt_on() || !pso || !fn) return;
+  char n[24];
+  @autoreleasepool {
+    const char *s = [[(id<MTLFunction>)fn name] UTF8String];
+    snprintf(n, sizeof n, "%s", s ? s : "?");
+  }
+  pthread_mutex_lock(&madeira_gt_lock);
+  if (!madeira_gt_psos) madeira_gt_psos = calloc(MADEIRA_GT_PSO_CAP, sizeof *madeira_gt_psos);
+  if (madeira_gt_psos) {
+    uint64_t h = ((uint64_t)pso >> 4) * 2654435761u;
+    for (unsigned i = 0; i < 64; i++) {
+      struct madeira_gt_pso *e = &madeira_gt_psos[(h + i) % MADEIRA_GT_PSO_CAP];
+      if (!e->pso || e->pso == (uint64_t)pso) {
+        e->pso = (uint64_t)pso;
+        snprintf(e->name, sizeof e->name, "%s", n);
+        break;
+      }
+    }
+  }
+  pthread_mutex_unlock(&madeira_gt_lock);
+}
+
+static const char *madeira_gt_pso_name(obj_handle_t pso) {
+  const char *r = "?";
+  pthread_mutex_lock(&madeira_gt_lock);
+  if (madeira_gt_psos && pso) {
+    uint64_t h = ((uint64_t)pso >> 4) * 2654435761u;
+    for (unsigned i = 0; i < 64; i++) {
+      struct madeira_gt_pso *e = &madeira_gt_psos[(h + i) % MADEIRA_GT_PSO_CAP];
+      if (!e->pso) break;
+      if (e->pso == (uint64_t)pso) { r = e->name; break; }
+    }
+  }
+  pthread_mutex_unlock(&madeira_gt_lock);
+  return r;
+}
+
+/* Tracked float textures (retained for the session). */
+#define MADEIRA_GT_TEX_CAP 64u
+static id<MTLTexture> madeira_gt_tex[MADEIRA_GT_TEX_CAP];
+static unsigned madeira_gt_ntex;
+static unsigned long long madeira_gt_tex_bytes;
+
+/* bytes per texel, channels, kind (0 f32, 1 f16, 2 u32); 0 = not tracked */
+static unsigned madeira_gt_fmt(MTLPixelFormat pf, unsigned *nc, unsigned *kind) {
+  switch (pf) {
+  case MTLPixelFormatR32Float: *nc = 1; *kind = 0; return 4;
+  case MTLPixelFormatRG32Float: *nc = 2; *kind = 0; return 8;
+  case MTLPixelFormatRGBA32Float: *nc = 4; *kind = 0; return 16;
+  case MTLPixelFormatR16Float: *nc = 1; *kind = 1; return 2;
+  case MTLPixelFormatRG16Float: *nc = 2; *kind = 1; return 4;
+  case MTLPixelFormatRGBA16Float: *nc = 4; *kind = 1; return 8;
+  case MTLPixelFormatR32Uint: *nc = 1; *kind = 2; return 4;
+  default: return 0;
+  }
+}
+
+static void madeira_gt_note_texture(id<MTLTexture> t) {
+  if (!madeira_gt_on() || !t) return;
+  unsigned nc, kind, bpp = madeira_gt_fmt(t.pixelFormat, &nc, &kind);
+  if (!bpp || t.textureType != MTLTextureType2D || t.storageMode == MTLStorageModeMemoryless) return;
+  unsigned long long texels = (unsigned long long)t.width * t.height;
+  if (texels > 2048ull * 2048ull) return;
+  if (kind == 1 && texels > 4096) return;          /* only small 16-bit float targets */
+  if (kind == 2 && texels > 65536) return;
+  unsigned long long bytes = texels * bpp * (t.mipmapLevelCount > 1 ? 2 : 1);
+  pthread_mutex_lock(&madeira_gt_lock);
+  if (madeira_gt_ntex < MADEIRA_GT_TEX_CAP && madeira_gt_tex_bytes + bytes <= (160ull << 20)) {
+    madeira_gt_tex[madeira_gt_ntex++] = [t retain];
+    madeira_gt_tex_bytes += bytes;
+    fprintf(stderr, "[gpu-trace] madeira-bcd tracking texture #%u t%05lx fmt %lu %lux%lu mips %lu usage 0x%lx\n",
+            madeira_gt_ntex, madeira_gt_id(t), (unsigned long)t.pixelFormat, (unsigned long)t.width,
+            (unsigned long)t.height, (unsigned long)t.mipmapLevelCount, (unsigned long)t.usage);
+  }
+  pthread_mutex_unlock(&madeira_gt_lock);
+}
+
+static float madeira_gt_half(uint16_t h) {
+  uint32_t s = (uint32_t)(h & 0x8000u) << 16, e = (h >> 10) & 0x1fu, m = h & 0x3ffu, f;
+  if (e == 0) {
+    if (!m) f = s;
+    else {
+      e = 113;
+      while (!(m & 0x400u)) { m <<= 1; e--; }
+      f = s | (e << 23) | ((m & 0x3ffu) << 13);
+    }
+  } else if (e == 31) {
+    f = s | 0x7f800000u | (m << 13);
+  } else {
+    f = s | ((e + 112) << 23) | (m << 13);
+  }
+  float r;
+  memcpy(&r, &f, 4);
+  return r;
+}
+
+static unsigned long madeira_gt_base(id<MTLTexture> t) {
+  return t ? madeira_gt_id(t.parentTexture ? t.parentTexture : t) : 0;
+}
+
+static void madeira_gt_texdesc(char *out, size_t n, id<MTLTexture> t) {
+  if (!t) { snprintf(out, n, "-"); return; }
+  id<MTLTexture> base = t.parentTexture ? t.parentTexture : t;
+  snprintf(out, n, "t%05lx%s/%lu %lux%lu", madeira_gt_id(base), t.parentTexture ? "v" : "",
+           (unsigned long)t.pixelFormat, (unsigned long)t.width, (unsigned long)t.height);
+}
+
+static void madeira_gt_line(const char *fmt, ...) {
+  if (madeira_gt_lines >= 5000) {
+    if (madeira_gt_lines++ == 5000) fprintf(stderr, "[gpu-trace] F%u ... (trace capped at 5000 lines)\n", madeira_gt_frame);
+    return;
+  }
+  madeira_gt_lines++;
+  char buf[1024];
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(buf, sizeof buf, fmt, ap);
+  va_end(ap);
+  fprintf(stderr, "[gpu-trace] F%u %s\n", madeira_gt_frame, buf);
+}
+
+static const char *madeira_gt_la(unsigned a) { return a == 0 ? "dontcare" : a == 1 ? "load" : a == 2 ? "clear" : "?"; }
+static const char *madeira_gt_sa(unsigned a) {
+  return a == 0 ? "dontcare" : a == 1 ? "store" : a == 2 ? "resolve" : a == 3 ? "store+resolve" : "?";
+}
+
+/* attachments of the traced render pass, for the SRV hazard check */
+static unsigned long madeira_gt_ratt[9];
+static unsigned madeira_gt_natt, madeira_gt_rhaz, madeira_gt_ruav;
+static char madeira_gt_rhazd[160], madeira_gt_ruavd[300];
+
+static void madeira_gt_render_pass(const struct WMTRenderPassInfo *info, obj_handle_t enc) {
+  if (!madeira_gt_tracing || !info) return;
+  madeira_gt_natt = 0;
+  madeira_gt_rhaz = 0;
+  madeira_gt_rhazd[0] = 0;
+  madeira_gt_ruav = 0;
+  madeira_gt_ruavd[0] = 0;
+  for (unsigned i = 0; i < 8; i++)
+    if (info->colors[i].texture) madeira_gt_ratt[madeira_gt_natt++] = madeira_gt_base((id<MTLTexture>)info->colors[i].texture);
+  if (info->depth.texture) madeira_gt_ratt[madeira_gt_natt++] = madeira_gt_base((id<MTLTexture>)info->depth.texture);
+  char b[1024], d[96];
+  int o = snprintf(b, sizeof b, "RP e%05lx rt=%ux%u", madeira_gt_id((id)enc), info->render_target_width,
+                   info->render_target_height);
+  for (unsigned i = 0; i < 8 && o < (int)sizeof b - 128; i++) {
+    if (!info->colors[i].texture) continue;
+    madeira_gt_texdesc(d, sizeof d, (id<MTLTexture>)info->colors[i].texture);
+    o += snprintf(b + o, sizeof b - o, " c%u=%s L%u %s/%s", i, d, (unsigned)info->colors[i].level,
+                  madeira_gt_la(info->colors[i].load_action), madeira_gt_sa(info->colors[i].store_action));
+  }
+  if (info->depth.texture && o < (int)sizeof b - 128) {
+    madeira_gt_texdesc(d, sizeof d, (id<MTLTexture>)info->depth.texture);
+    o += snprintf(b + o, sizeof b - o, " depth=%s %s/%s", d, madeira_gt_la(info->depth.load_action),
+                  madeira_gt_sa(info->depth.store_action));
+  }
+  if (info->stencil.texture && o < (int)sizeof b - 128) {
+    snprintf(b + o, sizeof b - o, " stencil %s/%s", madeira_gt_la(info->stencil.load_action),
+             madeira_gt_sa(info->stencil.store_action));
+  }
+  madeira_gt_line("%s", b);
+}
+
+/* The DXBC of every compute / pixel shader a traced frame uses is written to
+ * Documents/shader-dump by airconv (tools/patch-airconv-gow-experiments.py
+ * keeps a registry of live shaders while MADEIRA_GPU_TRACE is set). */
+extern int madeira_airconv_dump_function(const char *fn);
+static unsigned madeira_gt_dumped, madeira_gt_unknown;
+
+static void madeira_gt_dump_fn(const char *name) {
+  static char seen[4096][12];
+  static unsigned nseen;
+  if (!name || name[0] == '?') return;
+  const char *u = strchr(name, '_');
+  if (!u) return;
+  char key[12];
+  snprintf(key, sizeof key, "%.11s", u + 1);
+  for (unsigned i = 0; i < nseen; i++)
+    if (!strcmp(seen[i], key)) return;
+  if (nseen < 4096) snprintf(seen[nseen++], sizeof seen[0], "%s", key);
+  int r = madeira_airconv_dump_function(name);
+  if (r > 0) madeira_gt_dumped++;
+  else if (r < 0) madeira_gt_unknown++;
+}
+
+/* per render encoder: draws and fragment functions, printed at endEncoding */
+static obj_handle_t madeira_gt_renc;
+static unsigned madeira_gt_rdraws, madeira_gt_rnames;
+static char madeira_gt_rname[6][24];
+static double madeira_gt_rvp[4];
+
+static void madeira_gt_walk(int kind, obj_handle_t enc, const struct wmtcmd_base *c) {
+  if (!madeira_gt_tracing) return;
+  static obj_handle_t cenc;
+  static char cname[24] = "?";
+  static uint64_t tg[3];
+  static char res[640];
+  static int reso;
+  static unsigned long hb[16];
+  static unsigned hu[16], nh;
+  if (kind == 0 && enc != madeira_gt_renc) {
+    madeira_gt_renc = enc;
+    madeira_gt_rdraws = madeira_gt_rnames = 0;
+    madeira_gt_rvp[0] = madeira_gt_rvp[1] = madeira_gt_rvp[2] = madeira_gt_rvp[3] = -1;
+  }
+  if (kind == 1 && enc != cenc) { cenc = enc; reso = 0; res[0] = 0; nh = 0; snprintf(cname, sizeof cname, "?"); }
+  for (; c; c = c->next.ptr) {
+    if (kind == 0) {
+      switch ((enum WMTRenderCommandType)c->type) {
+      case WMTRenderCommandSetPSO: {
+        const char *n = madeira_gt_pso_name(((const struct wmtcmd_render_setpso *)c)->pso);
+        madeira_gt_dump_fn(n);
+        unsigned i = 0;
+        for (; i < madeira_gt_rnames; i++) if (!strcmp(madeira_gt_rname[i], n)) break;
+        if (i == madeira_gt_rnames && madeira_gt_rnames < 6) snprintf(madeira_gt_rname[madeira_gt_rnames++], 24, "%s", n);
+        break;
+      }
+      case WMTRenderCommandUseResource: {
+        const struct wmtcmd_render_useresource *u = (const struct wmtcmd_render_useresource *)c;
+        id r = (id)u->resource;
+        if (!r) break;
+        if (u->usage & 2) {   /* writable in a render pass: a pixel-shader UAV */
+          if (madeira_gt_ruav++ < 4) {
+            char d[96];
+            size_t l = strlen(madeira_gt_ruavd);
+            if ([r conformsToProtocol:@protocol(MTLTexture)])
+              madeira_gt_texdesc(d, sizeof d, (id<MTLTexture>)r);
+            else
+              snprintf(d, sizeof d, "b%05lx/%lu", madeira_gt_id(r), (unsigned long)[(id<MTLBuffer>)r length]);
+            snprintf(madeira_gt_ruavd + l, sizeof madeira_gt_ruavd - l, " %s", d);
+          }
+        }
+        if (![r conformsToProtocol:@protocol(MTLTexture)]) break;
+        unsigned long b = madeira_gt_base((id<MTLTexture>)r);
+        for (unsigned i = 0; i < madeira_gt_natt; i++)
+          if (madeira_gt_ratt[i] == b) {
+            if (!madeira_gt_rhaz++) {
+              char d[96];
+              madeira_gt_texdesc(d, sizeof d, (id<MTLTexture>)r);
+              snprintf(madeira_gt_rhazd, sizeof madeira_gt_rhazd, "%s:%s%s", d, (u->usage & 1) ? "r" : "",
+                       (u->usage & 2) ? "w" : "");
+            }
+            break;
+          }
+        break;
+      }
+      case WMTRenderCommandSetViewports: {
+        const struct wmtcmd_render_setviewports *v = (const struct wmtcmd_render_setviewports *)c;
+        const struct WMTViewport *vp = v->viewports.ptr;
+        if (vp && v->viewport_count && madeira_gt_rvp[2] < 0) {
+          madeira_gt_rvp[0] = vp->originX; madeira_gt_rvp[1] = vp->originY;
+          madeira_gt_rvp[2] = vp->width; madeira_gt_rvp[3] = vp->height;
+        }
+        break;
+      }
+      case WMTRenderCommandDraw: case WMTRenderCommandDrawIndexed: case WMTRenderCommandDrawIndirect:
+      case WMTRenderCommandDrawIndexedIndirect: case WMTRenderCommandDrawMeshThreadgroups:
+      case WMTRenderCommandDrawMeshThreadgroupsIndirect: case WMTRenderCommandDXMTGeometryDraw:
+      case WMTRenderCommandDXMTGeometryDrawIndexed: case WMTRenderCommandDXMTGeometryDrawIndirect:
+      case WMTRenderCommandDXMTGeometryDrawIndexedIndirect: case WMTRenderCommandDXMTTessellationMeshDraw:
+      case WMTRenderCommandDXMTTessellationMeshDrawIndexed: case WMTRenderCommandDXMTTessellationMeshDrawIndirect:
+      case WMTRenderCommandDXMTTessellationMeshDrawIndexedIndirect:
+        madeira_gt_rdraws++;
+        break;
+      default:
+        break;
+      }
+    } else if (kind == 1) {
+      switch ((enum WMTComputeCommandType)c->type) {
+      case WMTComputeCommandSetPSO: {
+        const struct wmtcmd_compute_setpso *p = (const struct wmtcmd_compute_setpso *)c;
+        snprintf(cname, sizeof cname, "%s", madeira_gt_pso_name(p->pso));
+        madeira_gt_dump_fn(cname);
+        tg[0] = p->threadgroup_size.width; tg[1] = p->threadgroup_size.height; tg[2] = p->threadgroup_size.depth;
+        break;
+      }
+      case WMTComputeCommandUseResource: {
+        const struct wmtcmd_compute_useresource *u = (const struct wmtcmd_compute_useresource *)c;
+        id r = (id)u->resource;
+        char d[96];
+        if (!r || reso > (int)sizeof res - 100) break;
+        if ([r conformsToProtocol:@protocol(MTLTexture)]) {
+          madeira_gt_texdesc(d, sizeof d, (id<MTLTexture>)r);
+          if (nh < 16) { hb[nh] = madeira_gt_base((id<MTLTexture>)r); hu[nh] = (unsigned)u->usage; nh++; }
+        } else
+          snprintf(d, sizeof d, "b%05lx/%lu", madeira_gt_id(r), (unsigned long)[(id<MTLBuffer>)r length]);
+        reso += snprintf(res + reso, sizeof res - reso, " %s:%s%s", d, (u->usage & 1) ? "r" : "",
+                         (u->usage & 2) ? "w" : "");
+        break;
+      }
+      case WMTComputeCommandDispatch: case WMTComputeCommandDispatchThreads: {
+        const struct wmtcmd_compute_dispatch *p = (const struct wmtcmd_compute_dispatch *)c;
+        madeira_gt_line("CS %s %s=%llux%llux%llu tg=%llux%llux%llu new:%s", cname,
+                        c->type == WMTComputeCommandDispatch ? "groups" : "threads",
+                        (unsigned long long)p->size.width, (unsigned long long)p->size.height,
+                        (unsigned long long)p->size.depth, (unsigned long long)tg[0], (unsigned long long)tg[1],
+                        (unsigned long long)tg[2], reso ? res : " -");
+        for (unsigned a = 0; a < nh; a++)
+          for (unsigned b2 = a + 1; b2 < nh; b2++)
+            if (hb[a] == hb[b2] && ((hu[a] & 2) != (hu[b2] & 2)))
+              madeira_gt_line("HAZARD CS %s: t%05lx bound both read-only and writable in one dispatch -- D3D11 "
+                              "unbinds the SRV (reads 0), DXMT does not", cname, hb[a]);
+        reso = 0; res[0] = 0; nh = 0;
+        break;
+      }
+      case WMTComputeCommandDispatchIndirect:
+        madeira_gt_line("CS %s indirect tg=%llux%llux%llu new:%s", cname, (unsigned long long)tg[0],
+                        (unsigned long long)tg[1], (unsigned long long)tg[2], reso ? res : " -");
+        reso = 0; res[0] = 0; nh = 0;
+        break;
+      default:
+        break;
+      }
+    } else {
+      char s[96], d[96];
+      switch ((enum WMTBlitCommandType)c->type) {
+      case WMTBlitCommandCopyFromTextureToTexture: {
+        const struct wmtcmd_blit_copy_from_texture_to_texture *b = (const void *)c;
+        madeira_gt_texdesc(s, sizeof s, (id<MTLTexture>)b->src);
+        madeira_gt_texdesc(d, sizeof d, (id<MTLTexture>)b->dst);
+        madeira_gt_line("BLIT tex %s L%u -> %s L%u size %llux%llu", s, b->src_level, d, b->dst_level,
+                        (unsigned long long)b->src_size.width, (unsigned long long)b->src_size.height);
+        break;
+      }
+      case WMTBlitCommandCopyFromTextureToBuffer: {
+        const struct wmtcmd_blit_copy_from_texture_to_buffer *b = (const void *)c;
+        madeira_gt_texdesc(s, sizeof s, (id<MTLTexture>)b->src);
+        madeira_gt_line("BLIT readback %s L%u %llux%llu -> b%05lx+%llu", s, b->level,
+                        (unsigned long long)b->size.width, (unsigned long long)b->size.height,
+                        madeira_gt_id((id)b->dst), (unsigned long long)b->offset);
+        break;
+      }
+      case WMTBlitCommandCopyFromBufferToBuffer: {
+        const struct wmtcmd_blit_copy_from_buffer_to_buffer *b = (const void *)c;
+        madeira_gt_line("BLIT buf b%05lx+%llu -> b%05lx+%llu %llu bytes", madeira_gt_id((id)b->src),
+                        (unsigned long long)b->src_offset, madeira_gt_id((id)b->dst),
+                        (unsigned long long)b->dst_offset, (unsigned long long)b->copy_length);
+        break;
+      }
+      case WMTBlitCommandCopyFromBufferToTexture: {
+        const struct wmtcmd_blit_copy_from_buffer_to_texture *b = (const void *)c;
+        madeira_gt_texdesc(d, sizeof d, (id<MTLTexture>)b->dst);
+        madeira_gt_line("BLIT upload -> %s", d);
+        break;
+      }
+      case WMTBlitCommandGenerateMipmaps: {
+        const struct wmtcmd_blit_generate_mipmaps *b = (const void *)c;
+        madeira_gt_texdesc(d, sizeof d, (id<MTLTexture>)b->texture);
+        madeira_gt_line("BLIT mipgen %s", d);
+        break;
+      }
+      default:
+        break;
+      }
+    }
+  }
+}
+
+static void madeira_gt_end_encoder(obj_handle_t enc) {
+  if (!madeira_gt_tracing || enc != madeira_gt_renc) return;
+  char b[256];
+  int o = 0;
+  b[0] = 0;
+  for (unsigned i = 0; i < madeira_gt_rnames && o < (int)sizeof b - 30; i++)
+    o += snprintf(b + o, sizeof b - o, " %s", madeira_gt_rname[i]);
+  madeira_gt_line("RP e%05lx end: %u draws, vp0 %.0f,%.0f %.0fx%.0f, fs:%s%s%s", madeira_gt_id((id)enc), madeira_gt_rdraws,
+                  madeira_gt_rvp[0], madeira_gt_rvp[1], madeira_gt_rvp[2], madeira_gt_rvp[3], o ? b : " -",
+                  madeira_gt_ruav ? " | uav:" : "", madeira_gt_ruav ? madeira_gt_ruavd : "");
+  if (madeira_gt_rhaz)
+    madeira_gt_line("HAZARD RP e%05lx: an attachment is also bound as a shader resource (%s; %u times) -- D3D11 "
+                    "unbinds such an SRV (reads 0), DXMT does not", madeira_gt_id((id)enc), madeira_gt_rhazd,
+                    madeira_gt_rhaz);
+  madeira_gt_renc = 0;
+}
+
+/* Statistics of every tracked texture (full) or of the small ones (level 0
+ * and the last level), copied after the frame's command buffer. */
+struct madeira_gt_job { unsigned ti, level, w, h, bpp, nc, kind; size_t off, bpr; };
+
+static double madeira_gt_val(const struct madeira_gt_job *j, const uint8_t *p, unsigned x, unsigned y, unsigned c) {
+  const uint8_t *r = p + y * j->bpr;
+  if (j->kind == 0) { float f; memcpy(&f, r + (x * j->nc + c) * 4, 4); return f; }
+  if (j->kind == 1) { uint16_t hv; memcpy(&hv, r + (x * j->nc + c) * 2, 2); return madeira_gt_half(hv); }
+  uint32_t u;
+  memcpy(&u, r + x * 4, 4);
+  return u;
+}
+
+static void madeira_gt_stats(const char *tag, double t, unsigned ti, id<MTLTexture> tex, const struct madeira_gt_job *j,
+                             const uint8_t *p, int full) {
+  unsigned long n = 0, nan = 0, inf = 0, zero = 0, one = 0, b32 = 0;
+  double mn = 0, mx = 0, sum[4] = {0, 0, 0, 0}, row = 0, col = 0;
+  unsigned long cnt[4] = {0, 0, 0, 0};
+  int have = 0;
+  for (unsigned y = 0; y < j->h; y++)
+    for (unsigned x = 0; x < j->w; x++)
+      for (unsigned c = 0; c < j->nc; c++) {
+        double v = madeira_gt_val(j, p, x, y, c);
+        n++;
+        if (v != v) { nan++; continue; }
+        if (isinf(v)) { inf++; continue; }
+        if (v == 0) zero++;
+        if (v == 1.0) one++;
+        if (v == 32.0) b32++;
+        if (!have) { mn = mx = v; have = 1; }
+        if (v < mn) mn = v;
+        if (v > mx) mx = v;
+        sum[c] += v; cnt[c]++;
+        if (c == 0 && y == j->h - 1) row += v;
+        if (c == 0 && x == j->w - 1) col += v;
+      }
+  char vals[400];
+  int o = 0;
+  vals[0] = 0;
+  if ((unsigned long)j->w * j->h <= 16) {
+    for (unsigned y = 0; y < j->h; y++)
+      for (unsigned x = 0; x < j->w && o < (int)sizeof vals - 40; x++)
+        for (unsigned c = 0; c < j->nc && c < 4; c++)
+          o += snprintf(vals + o, sizeof vals - o, "%s%g", (x || y || c) ? (c ? "," : " ") : " vals=",
+                        madeira_gt_val(j, p, x, y, c));
+  }
+  fprintf(stderr,
+          "[%s] t=%.1f #%u t%05lx fmt %lu %lux%lu L%u %ux%u: n=%lu nan=%lu inf=%lu zero=%lu one=%lu b32=%lu min=%g "
+          "max=%g mean=%g/%g/%g/%g lastrow=%g lastcol=%g%s\n",
+          tag, t, ti + 1, madeira_gt_id(tex), (unsigned long)tex.pixelFormat, (unsigned long)tex.width,
+          (unsigned long)tex.height, j->level, j->w, j->h, n, nan, inf, zero, one, b32, mn, mx,
+          cnt[0] ? sum[0] / cnt[0] : 0, cnt[1] ? sum[1] / cnt[1] : 0, cnt[2] ? sum[2] / cnt[2] : 0,
+          cnt[3] ? sum[3] / cnt[3] : 0, j->w ? row / j->w : 0, j->h ? col / j->h : 0, vals);
+  if (!full || (unsigned long)j->w * j->h <= 16) return;
+  /* Where the values are: small grids row by row (channel 0), larger ones as
+   * a 16x9 map of block means (finite values; '-' = no finite value). */
+  char line[1400];
+  if ((unsigned long)j->w * j->h <= 4096 && j->w <= 128) {
+    for (unsigned y = 0; y < j->h; y++) {
+      o = snprintf(line, sizeof line, "[%s]   t%05lx L%u row %2u:", tag, madeira_gt_id(tex), j->level, y);
+      for (unsigned x = 0; x < j->w && o < (int)sizeof line - 16; x++)
+        o += snprintf(line + o, sizeof line - o, " %.4g", madeira_gt_val(j, p, x, y, 0));
+      fprintf(stderr, "%s\n", line);
+    }
+  } else if (j->w >= 16 && j->h >= 9) {
+    for (unsigned by = 0; by < 9; by++) {
+      o = snprintf(line, sizeof line, "[%s]   t%05lx L%u map %u/9:", tag, madeira_gt_id(tex), j->level, by + 1);
+      for (unsigned bx = 0; bx < 16; bx++) {
+        unsigned x0 = bx * j->w / 16, x1 = (bx + 1) * j->w / 16, y0 = by * j->h / 9, y1 = (by + 1) * j->h / 9;
+        double acc = 0;
+        unsigned long k = 0;
+        for (unsigned y = y0; y < y1; y++)
+          for (unsigned x = x0; x < x1; x++) {
+            double v = madeira_gt_val(j, p, x, y, 0);
+            if (v == v && !isinf(v)) { acc += v; k++; }
+          }
+        if (k) o += snprintf(line + o, sizeof line - o, " %.4g", acc / k);
+        else o += snprintf(line + o, sizeof line - o, " -");
+      }
+      fprintf(stderr, "%s\n", line);
+    }
+  }
+}
+
+static void madeira_gt_dump(id<MTLCommandBuffer> after, int full) {
+  @autoreleasepool {
+    id<MTLTexture> list[MADEIRA_GT_TEX_CAP];
+    unsigned n;
+    pthread_mutex_lock(&madeira_gt_lock);
+    n = madeira_gt_ntex;
+    for (unsigned i = 0; i < n; i++) list[i] = madeira_gt_tex[i];
+    pthread_mutex_unlock(&madeira_gt_lock);
+    if (!n) return;
+    static struct madeira_gt_job jobs[512];
+    unsigned nj = 0;
+    size_t total = 0;
+    for (unsigned i = 0; i < n && nj < 512; i++) {
+      unsigned nc, kind, bpp = madeira_gt_fmt(list[i].pixelFormat, &nc, &kind);
+      unsigned W = (unsigned)list[i].width, H = (unsigned)list[i].height, levels = (unsigned)list[i].mipmapLevelCount;
+      if (!bpp || (!full && (unsigned long)W * H > 40000)) continue;
+      for (unsigned L = 0; L < levels && L < 12 && nj < 512; L++) {
+        if (!full && L != 0 && L != levels - 1) continue;
+        struct madeira_gt_job *j = &jobs[nj++];
+        j->ti = i; j->level = L; j->bpp = bpp; j->nc = nc; j->kind = kind;
+        j->w = W >> L ? W >> L : 1;
+        j->h = H >> L ? H >> L : 1;
+        j->bpr = (size_t)j->w * bpp;
+        j->off = total;
+        total += (j->bpr * j->h + 255) & ~(size_t)255;
+      }
+    }
+    if (!nj || !total) return;
+    id<MTLDevice> dev = after.device;
+    id<MTLBuffer> buf = [dev newBufferWithLength:total options:MTLResourceStorageModeShared];
+    if (!buf) return;
+    id<MTLCommandBuffer> cb = [[after commandQueue] commandBuffer];
+    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+    for (unsigned k = 0; k < nj; k++) {
+      struct madeira_gt_job *j = &jobs[k];
+      [blit copyFromTexture:list[j->ti]
+                     sourceSlice:0
+                     sourceLevel:j->level
+                    sourceOrigin:MTLOriginMake(0, 0, 0)
+                      sourceSize:MTLSizeMake(j->w, j->h, 1)
+                        toBuffer:buf
+               destinationOffset:j->off
+          destinationBytesPerRow:j->bpr
+        destinationBytesPerImage:j->bpr * j->h];
+    }
+    [blit endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    const uint8_t *base = (const uint8_t *)[buf contents];
+    double t = madeira_gt_now() - madeira_gt_t0;
+    if (base)
+      for (unsigned k = 0; k < nj; k++)
+        madeira_gt_stats(full ? "gpu-trace" : "gpu-val", t, jobs[k].ti, list[jobs[k].ti], &jobs[k], base + jobs[k].off,
+                         full);
+    [buf release];
+  }
+}
+
+static void madeira_gt_note_present(obj_handle_t cb) {
+  if (madeira_gt_on()) madeira_gt_present_cb = cb;
+}
+
+static void madeira_gt_after_commit(obj_handle_t cb) {
+  if (!madeira_gt_on() || !cb || cb != madeira_gt_present_cb) return;
+  madeira_gt_present_cb = 0;
+  double now = madeira_gt_now();
+  if (madeira_gt_t0 == 0) {
+    madeira_gt_t0 = now;
+    madeira_gt_next_full = now + madeira_gt_start;
+    /* madeira-bcd gpu-stall-v1: in slow mode the value dumps begin with the first slow trace */
+    madeira_gt_next_small = madeira_gt_slow_ms > 0 ? HUGE_VAL : now + madeira_gt_start;
+  }
+  /* madeira-bcd gpu-stall-v1: the present-to-present gap, and how many such gaps in a row were slow */
+  double madeira_gap_ms = madeira_gt_last_present > 0 ? (now - madeira_gt_last_present) * 1000.0 : 0;
+  madeira_gt_last_present = now;
+  if (madeira_gt_slow_ms > 0)
+    madeira_gt_slow_run = madeira_gap_ms > madeira_gt_slow_ms ? madeira_gt_slow_run + 1 : 0;
+  madeira_gt_frame++;
+  if (madeira_gt_tracing) {
+    madeira_gt_tracing = 0;
+    fprintf(stderr, "[gpu-trace] F%u frame end (%u lines; %u new shader DXBC files in Documents/shader-dump, "
+                    "%u names without a live shader); float targets after it:\n", madeira_gt_frame - 1,
+            madeira_gt_lines, madeira_gt_dumped, madeira_gt_unknown);
+    madeira_gt_dump((id<MTLCommandBuffer>)cb, 1);
+    return;
+  }
+  if (madeira_gt_full_left > 0 && now >= madeira_gt_next_full && (madeira_gt_slow_ms <= 0 || madeira_gt_slow_run >= 3)) {
+    madeira_gt_full_left--;
+    madeira_gt_next_full = now + 60.0;
+    madeira_gt_lines = 0;
+    if (madeira_gt_slow_ms > 0) {   /* madeira-bcd gpu-stall-v1 */
+      fprintf(stderr, "[gpu-trace] F%u frame begin (slow: %d presents in a row more than %.0f ms apart, the last %.0f ms; t=%.1f s)\n",
+              madeira_gt_frame, madeira_gt_slow_run, madeira_gt_slow_ms, madeira_gap_ms, now - madeira_gt_t0);
+      if (madeira_gt_next_small == HUGE_VAL) madeira_gt_next_small = now + madeira_gt_every;
+    } else
+      fprintf(stderr, "[gpu-trace] F%u frame begin (t=%.1f s)\n", madeira_gt_frame, now - madeira_gt_t0);
+    madeira_gt_tracing = 1;
+    return;
+  }
+  if (madeira_gt_small_left > 0 && now >= madeira_gt_next_small) {
+    madeira_gt_small_left--;
+    madeira_gt_next_small = now + madeira_gt_every;
+    madeira_gt_dump((id<MTLCommandBuffer>)cb, 0);
+  }
+}
+
+/* [rb-src]: where each distinct small readback comes from. */
+static void madeira_gt_note_bufcopy(obj_handle_t src, uint64_t src_off, obj_handle_t dst, uint64_t dst_off, uint64_t len) {
+  static struct { obj_handle_t src; uint64_t off, len; } seen[32];
+  static unsigned nseen;
+  if (!madeira_gt_on() || len > 256 || !src || !dst) return;
+  if (((id<MTLBuffer>)dst).storageMode != MTLStorageModeShared) return;
+  pthread_mutex_lock(&madeira_gt_lock);
+  unsigned i = 0;
+  for (; i < nseen; i++) if (seen[i].src == src && seen[i].off == src_off && seen[i].len == len) break;
+  if (i == nseen && nseen < 32) {
+    seen[nseen].src = src; seen[nseen].off = src_off; seen[nseen].len = len; nseen++;
+    fprintf(stderr, "[rb-src] madeira-bcd small readback #%u: %llu bytes from b%05lx+%llu (storage %lu, %lu bytes) "
+                    "to shared b%05lx+%llu\n", nseen, (unsigned long long)len, madeira_gt_id((id)src),
+            (unsigned long long)src_off, (unsigned long)((id<MTLBuffer>)src).storageMode,
+            (unsigned long)((id<MTLBuffer>)src).length, madeira_gt_id((id)dst), (unsigned long long)dst_off);
+  }
+  pthread_mutex_unlock(&madeira_gt_lock);
+}
+
+/* madeira-bcd gpu-stall-v1 (round 624, agent D2 S15; tools/patch-winemetal-gpu-stall.py): MADEIRA_GPU_STALL_MS=<ms> names a command
+ * buffer still unfinished <ms> after its commit, once per stall, and on its completion how long it waited to be scheduled and how long
+ * the GPU ran it. Off (nothing tracked, no thread) unless the switch holds a number from 100 to 60000. */
+#define MADEIRA_GS_SLOTS 256
+static struct { unsigned long long seq; double commit_t, sched_t; int state; } madeira_gs_slot[MADEIRA_GS_SLOTS];
+static pthread_mutex_t madeira_gs_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_once_t madeira_gs_once = PTHREAD_ONCE_INIT;
+static double madeira_gs_limit;                               /* seconds; 0 = off */
+static unsigned long long madeira_gs_seq, madeira_gs_open;    /* open: the buffer named for the stall in progress */
+static unsigned madeira_gs_stalls, madeira_gs_untracked;
+
+static double madeira_gs_now(void) {
+  return (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;
+}
+
+/* One look at the tracked buffers: the oldest unfinished one, named once when it passes the limit. */
+static void madeira_gs_scan(double now) {
+  int oldest = -1, inflight = 0, scheduled = 0;
+  pthread_mutex_lock(&madeira_gs_lock);
+  for (int i = 0; i < MADEIRA_GS_SLOTS; i++) {
+    if (!madeira_gs_slot[i].state) continue;
+    inflight++;
+    if (madeira_gs_slot[i].state == 2) scheduled++;
+    if (oldest < 0 || madeira_gs_slot[i].commit_t < madeira_gs_slot[oldest].commit_t) oldest = i;
+  }
+  if (oldest >= 0 && !madeira_gs_open && now - madeira_gs_slot[oldest].commit_t > madeira_gs_limit) {
+    madeira_gs_open = madeira_gs_slot[oldest].seq;
+    madeira_gs_stalls++;
+    if (madeira_gs_stalls <= 32 || !(madeira_gs_stalls % 100))
+      fprintf(stderr, "[gpu-stall] madeira-bcd #%u: command buffer %llu unfinished %.0f ms after its commit (%s); %d in flight, "
+                      "%d of them scheduled, %u not tracked\n", madeira_gs_stalls, madeira_gs_slot[oldest].seq,
+              (now - madeira_gs_slot[oldest].commit_t) * 1000.0,
+              madeira_gs_slot[oldest].state == 2 ? "scheduled: on the GPU or waiting for it" : "committed, not yet scheduled",
+              inflight, scheduled, madeira_gs_untracked);
+  }
+  pthread_mutex_unlock(&madeira_gs_lock);
+}
+
+static void *madeira_gs_watch(void *arg) {
+  (void)arg;
+  for (;;) {
+    struct timespec half = { 0, 500 * 1000 * 1000 };
+    nanosleep(&half, NULL);
+    madeira_gs_scan(madeira_gs_now());
+  }
+  return NULL;
+}
+
+static void madeira_gs_init(void) {
+  const char *e = getenv("MADEIRA_GPU_STALL_MS");
+  double ms = e && *e ? atof(e) : 0;
+  pthread_t thread;
+  pthread_attr_t attr;
+  if (ms < 100 || ms > 60000) return;
+  madeira_gs_limit = ms / 1000.0;
+  pthread_attr_init(&attr);
+  pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+  if (pthread_create(&thread, &attr, madeira_gs_watch, NULL) != 0) madeira_gs_limit = 0;
+  pthread_attr_destroy(&attr);
+  if (madeira_gs_limit > 0)
+    fprintf(stderr, "[gpu-stall] madeira-bcd on: a command buffer unfinished %.0f ms after its commit is named once per stall "
+                    "(MADEIRA_GPU_STALL_MS)\n", ms);
+}
+
+static void madeira_gs_track(id<MTLCommandBuffer> cb) {
+  int slot = -1;
+  unsigned long long seq;
+  pthread_once(&madeira_gs_once, madeira_gs_init);
+  if (madeira_gs_limit <= 0 || !cb) return;
+  pthread_mutex_lock(&madeira_gs_lock);
+  for (int i = 0; i < MADEIRA_GS_SLOTS; i++)
+    if (!madeira_gs_slot[i].state) { slot = i; break; }
+  seq = ++madeira_gs_seq;
+  if (slot >= 0) {
+    madeira_gs_slot[slot].seq = seq;
+    madeira_gs_slot[slot].commit_t = madeira_gs_now();
+    madeira_gs_slot[slot].sched_t = 0;
+    madeira_gs_slot[slot].state = 1;
+  } else
+    madeira_gs_untracked++;
+  pthread_mutex_unlock(&madeira_gs_lock);
+  if (slot < 0) return;
+  [cb addScheduledHandler:^(id<MTLCommandBuffer> buffer) {
+    (void)buffer;
+    pthread_mutex_lock(&madeira_gs_lock);
+    if (madeira_gs_slot[slot].seq == seq && madeira_gs_slot[slot].state == 1) {
+      madeira_gs_slot[slot].state = 2;
+      madeira_gs_slot[slot].sched_t = madeira_gs_now();
+    }
+    pthread_mutex_unlock(&madeira_gs_lock);
+  }];
+  [cb addCompletedHandler:^(id<MTLCommandBuffer> buffer) {
+    double now = madeira_gs_now(), commit_t = 0, sched_t = 0;
+    int named = 0;
+    pthread_mutex_lock(&madeira_gs_lock);
+    if (madeira_gs_slot[slot].seq == seq && madeira_gs_slot[slot].state) {
+      commit_t = madeira_gs_slot[slot].commit_t;
+      sched_t = madeira_gs_slot[slot].sched_t;
+      madeira_gs_slot[slot].state = 0;
+      if (madeira_gs_open == seq) {
+        madeira_gs_open = 0;
+        named = 1;
+      }
+    }
+    pthread_mutex_unlock(&madeira_gs_lock);
+    if (named) {
+      double gpu = buffer.GPUEndTime - buffer.GPUStartTime;
+      char sched_txt[64], gpu_txt[64];
+      if (sched_t > 0)
+        snprintf(sched_txt, sizeof sched_txt, "%.0f ms until it was scheduled", (sched_t - commit_t) * 1000.0);
+      else
+        snprintf(sched_txt, sizeof sched_txt, "no scheduled time");
+      if (buffer.GPUStartTime > 0 && gpu > 0)
+        snprintf(gpu_txt, sizeof gpu_txt, "the GPU ran it %.0f ms", gpu * 1000.0);
+      else
+        snprintf(gpu_txt, sizeof gpu_txt, "no GPU time");
+      fprintf(stderr, "[gpu-stall] madeira-bcd command buffer %llu done %.0f ms after its commit: %s, %s (status %ld%s)\n", seq,
+              (now - commit_t) * 1000.0, sched_txt, gpu_txt, (long)buffer.status, buffer.error ? ", an error" : "");
+    }
+  }];
+}
+
+/* madeira-bcd: pause while inactive (tools/patch-winemetal-pause-inactive.py).
+ * env.MADEIRA_PAUSE_IN_BACKGROUND = 1: a commit or a present waits while the app
+ * is not active, so iOS never refuses the game's GPU work from the background.
+ * Without the switch it returns at once (app/Madeira/WineProcessBridge.m). */
+extern int madeira_app_wait_active(const char *where);
 
 static NTSTATUS
 _MTLCommandBuffer_commit(void *obj) {
@@ -583,6 +1448,7 @@ _MTLCommandBuffer_commit(void *obj) {
     wmtr_call(RM_OP_COMMIT, &a, sizeof a, 0, 0, 0);
     return STATUS_SUCCESS;
   }
+  madeira_app_wait_active("commit");   /* madeira-bcd: pause while inactive */
   /* ml1140: retirement belongs to the GPU completion, not waitUntilCompleted.
    * The finish thread skips that wait for buffers already completed, so the
    * old subtraction counted them as queued forever and omitted their GPU time. */
@@ -592,11 +1458,16 @@ _MTLCommandBuffer_commit(void *obj) {
       uint64_t depth = atomic_fetch_sub_explicit(&g_madeira_cmdbuf_inflight, 1, memory_order_relaxed);
       double span = buffer.GPUEndTime - buffer.GPUStartTime;
       ios_frame_gpu(buffer.GPUStartTime > 0.0 && span > 0.0 ? (unsigned long long)(span * 1e9) : 0, depth);
+      ios_frame_gpu_span(buffer.GPUStartTime, buffer.GPUEndTime);   /* madeira-bcd: [frame] GPU timeline */
     }];
   }
   if (atomic_load_explicit(&g_madeira_gpu_meter, memory_order_relaxed))
     madeira_gpu_meter_attach((id<MTLCommandBuffer>)params->handle);
+  madeira_gs_track((id<MTLCommandBuffer>)params->handle);   /* madeira-bcd: gpu stall watch (gpu-stall-v1) */
   [(id<MTLCommandBuffer>)params->handle commit];
+  if (atomic_load_explicit(&g_pfx_pending, memory_order_relaxed))   /* madeira-bcd: present-fx: a stand-in was presented on a buffer; was it this one? */
+    madeira_pfx_after_commit((id<MTLCommandBuffer>)params->handle);
+  madeira_gt_after_commit(params->handle);   /* madeira-bcd: gpu trace */
   return STATUS_SUCCESS;
 }
 
@@ -797,6 +1668,9 @@ _MTLDevice_newBuffer(void *obj) {
   }
   id<MTLDevice> device = (id<MTLDevice>)params->device;
   struct WMTBufferInfo *info = params->info.ptr;
+#if TARGET_OS_IOS
+  const int suppliedMemory = info->memory.ptr != NULL;
+#endif
   id<MTLBuffer> buffer;
   if (info->memory.ptr) {
     buffer = [device newBufferWithBytesNoCopy:info->memory.ptr
@@ -807,6 +1681,14 @@ _MTLDevice_newBuffer(void *obj) {
     buffer = [device newBufferWithLength:info->length options:madeira_cpu_cache_mode((MTLResourceOptions)info->options)];
     info->memory.ptr = [buffer storageMode] == MTLStorageModePrivate ? NULL : [buffer contents];
   }
+#if TARGET_OS_IOS
+  if (!buffer && info->length) {
+    static _Atomic unsigned reports;
+    if (atomic_fetch_add_explicit(&reports, 1, memory_order_relaxed) < 8)
+      fprintf(stderr, "[wmt-buffer] local allocation failed length=%llu options=0x%llx placed=%d\n",
+              (unsigned long long)info->length, (unsigned long long)info->options, suppliedMemory);
+  }
+#endif
   params->ret = (obj_handle_t)buffer;
   info->gpu_address = [buffer gpuAddress];
   if (wmt_stale_probe_on()) wmt_freed_set((uintptr_t)buffer, 0);   /* ml1156: a new buffer at a recycled address is alive */
@@ -835,6 +1717,7 @@ _MTLDevice_newSamplerState(void *obj) {
 
   MTLSamplerDescriptor *sampler_desc = [[MTLSamplerDescriptor alloc] init];
   sampler_desc.borderColor = (MTLSamplerBorderColor)info->border_color;
+  madeira_note_border_sampler(info, sampler_desc);   /* madeira-bcd: gpu trace -- MADEIRA_BORDER */
   sampler_desc.rAddressMode = (MTLSamplerAddressMode)info->r_address_mode;
   sampler_desc.sAddressMode = (MTLSamplerAddressMode)info->s_address_mode;
   sampler_desc.tAddressMode = (MTLSamplerAddressMode)info->t_address_mode;
@@ -1168,10 +2051,51 @@ _MTLDevice_newTexture(void *obj) {
   MTLTextureDescriptor *desc = [[MTLTextureDescriptor alloc] init];
   fill_texture_descriptor(desc, info);
 
+  /* madeira-bcd: mtl-tex-fail (night round 2026-11-11, G10 S9: The Witness, Tomb Raider, Transformers, Danganronpa): Metal's descriptor validation
+   * aborts the process (SIGABRT, not an exception) on a size beyond the device's limit; refuse the sizes no Apple GPU accepts. */
+  if (desc.textureType != MTLTextureTypeTextureBuffer &&
+      (desc.width > 32768 || desc.height > 32768 || desc.depth > 2048 || desc.arrayLength > 2048)) {
+    static unsigned madeira_tex_refused;
+    unsigned n = __atomic_add_fetch(&madeira_tex_refused, 1, __ATOMIC_RELAXED);
+    if (n <= 8 || (n & (n - 1)) == 0)
+      fprintf(stderr, "[mtl-tex-fail] madeira-bcd #%u: refused %lux%lux%lu (array %lu, mips %lu, format %lu, type %lu, usage 0x%lx): "
+              "Metal aborts on a size above every Apple GPU's limit (32768; 3D depth and array length 2048)\n",
+              n, (unsigned long)desc.width, (unsigned long)desc.height, (unsigned long)desc.depth, (unsigned long)desc.arrayLength,
+              (unsigned long)desc.mipmapLevelCount, (unsigned long)desc.pixelFormat, (unsigned long)desc.textureType,
+              (unsigned long)desc.usage);
+    params->ret = 0;
+    info->gpu_resource_id = 0;
+    info->mach_port = 0;
+    [desc release];
+    return STATUS_SUCCESS;
+  }
+
   id<MTLTexture> ret = [device newTextureWithDescriptor:desc];
   params->ret = (obj_handle_t)ret;
   info->gpu_resource_id = [ret gpuResourceID]._impl;
   info->mach_port = 0;
+  { /* madeira-bcd: float experiments -- 32-bit float textures a shader may sample */
+    static int caps_logged;
+    static unsigned f32_count;
+    MTLPixelFormat pf = desc.pixelFormat;
+    if (!caps_logged) {
+      caps_logged = 1;
+      BOOL filt = [device respondsToSelector:@selector(supports32BitFloatFiltering)]
+                      ? [device supports32BitFloatFiltering] : NO;
+      fprintf(stderr, "[f32-tex] madeira-bcd device %s: supports32BitFloatFiltering=%d apple7=%d apple8=%d apple9=%d\n",
+              [[device name] UTF8String], (int)filt, (int)[device supportsFamily:MTLGPUFamilyApple7],
+              (int)[device supportsFamily:MTLGPUFamilyApple8], (int)[device supportsFamily:MTLGPUFamilyApple9]);
+    }
+    if ((pf == MTLPixelFormatR32Float || pf == MTLPixelFormatRG32Float || pf == MTLPixelFormatRGBA32Float) &&
+        (desc.usage & MTLTextureUsageShaderRead)) {
+      f32_count++;
+      if (f32_count <= 12 || (f32_count & 255) == 0)
+        fprintf(stderr, "[f32-tex] madeira-bcd sampled 32-bit float texture #%u: format %lu %lux%lu mips %lu usage 0x%lx\n",
+                f32_count, (unsigned long)pf, (unsigned long)desc.width, (unsigned long)desc.height,
+                (unsigned long)desc.mipmapLevelCount, (unsigned long)desc.usage);
+    }
+  }
+  madeira_gt_note_texture(ret);   /* madeira-bcd: gpu trace */
 
   [desc release];
   return STATUS_SUCCESS;
@@ -1331,6 +2255,30 @@ _MTLDevice_newLibrary(void *obj) {
   return STATUS_SUCCESS;
 }
 
+/* PIPELINE ARCHIVE (dual-generation: Metal 4 chunked MTL4Archive + compiler
+ * rotation on iOS 26+/macOS 26+, with hardened Metal 3 MTLBinaryArchive fallback
+ * on iOS 18-25 or MADEIRA_PSO_ARCHIVE_MTL4=0). Serves both D3D12 (op 11) and
+ * DXMT D3D11/D3D9 (op 42 / auto-activation on first PSO creation). */
+#include "DeckPipelineArchive.h"
+
+static int madeira_arch_name(const char *dir) {
+  int ok = deck_arch_global_set_dir(dir);
+  if (ok && !wmtr_enabled() && deck_arch_env_bool("MADEIRA_ARCH_ASYNC_WARMUP", 1)) {
+    struct deck_pipeline_archive *g = deck_arch_global();
+    if (atomic_load_explicit(&g->dir_source, memory_order_acquire) == 2 &&
+        atomic_load_explicit(&g->loaded, memory_order_acquire) == 0) {
+      @autoreleasepool {
+        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+        if (dev) {
+          deck_arch_maybe_async_warmup(g, dev);
+          [dev release];
+        }
+      }
+    }
+  }
+  return ok;
+}
+
 static NTSTATUS
 _MTLLibrary_newFunction(void *obj) {
   struct unixcall_generic_obj_uint64_obj_ret *params = obj;
@@ -1354,7 +2302,9 @@ _MTLLibrary_newFunction(void *obj) {
   }
   id<MTLLibrary> library = (id<MTLLibrary>)params->handle;
   NSString *name = [[NSString alloc] initWithCString:(char *)params->arg encoding:NSUTF8StringEncoding];
-  params->ret = (obj_handle_t)[library newFunctionWithName:name];
+  id<MTLFunction> fn = [library newFunctionWithName:name];
+  if (fn) deck_arch_tag_function(fn, library, name, nil);
+  params->ret = (obj_handle_t)fn;
   [name release];
   return STATUS_SUCCESS;
 }
@@ -1371,380 +2321,6 @@ _NSObject_description(void *obj) {
   struct unixcall_generic_obj_obj_ret *params = obj;
   params->ret = (obj_handle_t)[(NSObject *)params->handle description];
   return STATUS_SUCCESS;
-}
-
-/* PIPELINE ARCHIVE (madeira.cfg pso-archive = 1, read by madeira-d3d12;
- * default 0). Metal keeps what it compiled in its own cache, which iOS can empty
- * between sessions: logs 2026-10-26 found 6,904 of 6,986 pipelines there in one
- * session and 19 of the first 500 in the next, which then compiled for minutes at
- * 420-550 ms each. madeira-d3d12 names a directory (MadeiraCtl op 11: its shader
- * cache build directory, one folder per executable). Every render and compute
- * pipeline created below looks in the archives saved there first
- * (MTLPipelineOptionFailOnBinaryArchiveMiss, so a miss costs a lookup, not a
- * compile). A pipeline that is not there is created as before and added, on a
- * utility queue, to an open archive that is saved as the next chunk file every
- * MADEIRA_ARCH_CHUNK pipelines and 10 s after the last one; a saved chunk joins
- * the lookup list at once. A chunk Metal cannot load (another OS or GPU) is
- * deleted. The files live in the app's Documents (the Wine prefix), which iOS
- * does not purge. madeira-d3d12 names a directory that outlives builds (a new
- * build's converter that writes the same shader finds it; a changed shader is
- * a miss), so the chunks are capped: MADEIRA_PSO_ARCHIVE_MB (default 1024) in
- * all, the oldest deleted at load down to three quarters of it, and no chunk
- * added once a session reaches it.
- *
- * Inline add (log 2026-10-27 01:00, the first session with an empty directory):
- * the queue add compiled every pipeline a second time (avg 94 ms rising to
- * 403 ms an add, one queue) and kept 1,536 of the 6,027 misses by the end. A
- * miss now takes one of MADEIRA_ARCH_SLOTS open archives (one thread at a time),
- * is compiled once by the add and created from that archive; with every slot
- * busy, or the add refused, it is created and queued as before. A full slot is
- * saved as a chunk on the queue. MADEIRA_PSO_ARCHIVE_INLINE=0 = the queue only. */
-#include <dirent.h>
-#define MADEIRA_ARCH_CHUNK 128
-static char madeira_arch_dir[1024];
-static _Atomic int madeira_arch_named;           /* 0 none, 1 being written, 2 ready */
-static os_unfair_lock madeira_arch_lock = OS_UNFAIR_LOCK_INIT;
-static NSArray *madeira_arch_list;               /* saved chunks; replaced whole, never mutated */
-static dispatch_queue_t madeira_arch_q;          /* adds and saves, in order */
-static id<MTLDevice> madeira_arch_device;
-static id<MTLBinaryArchive> madeira_arch_open;   /* madeira_arch_q only */
-static unsigned madeira_arch_open_n, madeira_arch_next, madeira_arch_timer;
-static uint64_t madeira_arch_last_add;
-static _Atomic unsigned long long madeira_arch_bytes, madeira_arch_cap;   /* all chunks; the cap */
-static _Atomic long madeira_arch_hits, madeira_arch_misses, madeira_arch_added, madeira_arch_add_failed;
-static _Atomic uint64_t madeira_arch_add_ns;
-#define MADEIRA_ARCH_SLOTS 4
-static struct madeira_arch_slot {
-  os_unfair_lock lock;
-  id<MTLBinaryArchive> open;
-  unsigned n;
-  uint64_t last;
-} madeira_arch_slots[MADEIRA_ARCH_SLOTS];
-static _Atomic long madeira_arch_inline, madeira_arch_inline_slow;
-static _Atomic uint64_t madeira_arch_inline_add_ns, madeira_arch_inline_create_ns;
-
-static int madeira_arch_inline_on(void) {
-  static int on = -1;
-  if (on < 0) {
-    const char *e = getenv("MADEIRA_PSO_ARCHIVE_INLINE");
-    on = !(e && !strcmp(e, "0"));
-  }
-  return on;
-}
-
-static int madeira_arch_name(const char *dir) {
-  int expect = 0;
-  if (!dir || !*dir || strlen(dir) >= sizeof madeira_arch_dir) return 0;
-  if (!atomic_compare_exchange_strong(&madeira_arch_named, &expect, 1))
-    return !strcmp(madeira_arch_dir, dir);   /* named already: the same directory is fine */
-  strcpy(madeira_arch_dir, dir);
-  mkdir(madeira_arch_dir, 0755);
-  atomic_store_explicit(&madeira_arch_named, 2, memory_order_release);
-  return 1;
-}
-
-static id<MTLBinaryArchive> madeira_arch_open_file(const char *path, NSError **err) {
-  MTLBinaryArchiveDescriptor *desc = [[MTLBinaryArchiveDescriptor alloc] init];
-  id<MTLBinaryArchive> a;
-  desc.url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path]];
-  a = [madeira_arch_device newBinaryArchiveWithDescriptor:desc error:err];
-  [desc release];
-  return a;
-}
-
-struct madeira_arch_file { unsigned k; unsigned long long size; };
-static int madeira_arch_file_cmp(const void *x, const void *y) {
-  unsigned a = ((const struct madeira_arch_file *)x)->k, b = ((const struct madeira_arch_file *)y)->k;
-  return a < b ? -1 : a > b;
-}
-
-static void madeira_arch_load(id<MTLDevice> device) {
-  NSMutableArray *list = [[NSMutableArray alloc] init];
-  struct madeira_arch_file *files = NULL;
-  unsigned bad = 0, old = 0, next = 0, nfiles = 0, room = 0;
-  int prune;
-  unsigned long long bytes = 0, total = 0, cap;
-  const char *env = getenv("MADEIRA_PSO_ARCHIVE_MB");
-  DIR *d;
-  struct dirent *e;
-  cap = (env && atoi(env) > 0 ? (unsigned long long)atoi(env) : 1024ull) << 20;
-  atomic_store_explicit(&madeira_arch_cap, cap, memory_order_relaxed);
-  madeira_arch_device = [device retain];
-  madeira_arch_q = dispatch_queue_create("madeira.pso-archive",
-      dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
-  if ((d = opendir(madeira_arch_dir))) {
-    while ((e = readdir(d))) {
-      char path[1200];
-      unsigned k;
-      int used = 0;
-      struct stat st;
-      if (sscanf(e->d_name, "chunk-%u%n", &k, &used) != 1 || !used) continue;
-      snprintf(path, sizeof path, "%s/%s", madeira_arch_dir, e->d_name);
-      if (strcmp(e->d_name + used, ".metalar")) { unlink(path); continue; }   /* a save that did not finish */
-      if (k >= next) next = k + 1;
-      if (stat(path, &st)) continue;
-      if (nfiles == room) {
-        struct madeira_arch_file *grown = realloc(files, (room = room ? room * 2 : 64) * sizeof *files);
-        if (!grown) break;
-        files = grown;
-      }
-      files[nfiles].k = k;
-      files[nfiles++].size = (unsigned long long)st.st_size;
-      total += (unsigned long long)st.st_size;
-    }
-    closedir(d);
-  }
-  if (nfiles) qsort(files, nfiles, sizeof *files, madeira_arch_file_cmp);
-  prune = total > cap;
-  for (unsigned i = 0; i < nfiles; i++) {
-    char path[1200];
-    snprintf(path, sizeof path, "%s/chunk-%u.metalar", madeira_arch_dir, files[i].k);
-    if (prune && total > cap / 4 * 3) {   /* over the cap: the oldest go, down to three quarters */
-      unlink(path);
-      total -= files[i].size;
-      old++;
-      continue;
-    }
-    @autoreleasepool {
-      NSError *err = nil;
-      id<MTLBinaryArchive> a = madeira_arch_open_file(path, &err);
-      if (a && !err) {
-        [list addObject:a];
-        bytes += files[i].size;
-      } else {
-        unlink(path);
-        bad++;
-      }
-      [a release];
-    }
-  }
-  free(files);
-  atomic_store_explicit(&madeira_arch_bytes, bytes, memory_order_relaxed);
-  madeira_arch_next = next;
-  os_unfair_lock_lock(&madeira_arch_lock);
-  madeira_arch_list = list;
-  os_unfair_lock_unlock(&madeira_arch_lock);
-  fprintf(stderr, "[pso-archive] %lu saved chunk(s), %llu MB of %llu, in %s; %u unreadable and %u old chunk(s) "
-                  "deleted (madeira.cfg pso-archive, MADEIRA_PSO_ARCHIVE_MB)\n", (unsigned long)list.count, bytes >> 20,
-          cap >> 20, madeira_arch_dir, bad, old);
-}
-
-static int madeira_arch_full(void) {
-  return atomic_load_explicit(&madeira_arch_bytes, memory_order_relaxed) >=
-         atomic_load_explicit(&madeira_arch_cap, memory_order_relaxed);
-}
-
-/* The saved chunks (retained; the caller releases), an empty list while none is
- * saved yet, or nil when no directory was named. */
-static NSArray *madeira_arch_lookup(id<MTLDevice> device) {
-  static dispatch_once_t once;
-  NSArray *list;
-  if (atomic_load_explicit(&madeira_arch_named, memory_order_acquire) != 2 || !device) return nil;
-  dispatch_once(&once, ^{ madeira_arch_load(device); });
-  os_unfair_lock_lock(&madeira_arch_lock);
-  list = [madeira_arch_list retain];
-  os_unfair_lock_unlock(&madeira_arch_lock);
-  return list;
-}
-
-static void madeira_arch_say(const char *what) {
-  long added = atomic_load_explicit(&madeira_arch_added, memory_order_relaxed);
-  long in = atomic_load_explicit(&madeira_arch_inline, memory_order_relaxed);
-  fprintf(stderr, "[pso-archive] %s: %ld pipelines found in the saved chunks, %ld not (%ld added, avg %.1f ms "
-                  "an add, %ld failed); inline %ld (avg %.1f ms the add, %.1f ms the create from it, %ld created slowly)\n",
-          what,
-          atomic_load_explicit(&madeira_arch_hits, memory_order_relaxed),
-          atomic_load_explicit(&madeira_arch_misses, memory_order_relaxed), added,
-          added ? (double)atomic_load_explicit(&madeira_arch_add_ns, memory_order_relaxed) / 1e6 / added : 0.0,
-          atomic_load_explicit(&madeira_arch_add_failed, memory_order_relaxed), in,
-          in ? (double)atomic_load_explicit(&madeira_arch_inline_add_ns, memory_order_relaxed) / 1e6 / in : 0.0,
-          in ? (double)atomic_load_explicit(&madeira_arch_inline_create_ns, memory_order_relaxed) / 1e6 / in : 0.0,
-          atomic_load_explicit(&madeira_arch_inline_slow, memory_order_relaxed));
-}
-
-static void madeira_arch_note_hit(void) {
-  long n = atomic_fetch_add_explicit(&madeira_arch_hits, 1, memory_order_relaxed) + 1;
-  if (n == 1 || (n % 2000) == 0) madeira_arch_say(n == 1 ? "first pipeline from the saved chunks" : "so far");
-}
-
-/* madeira_arch_q: an archive of n pipelines becomes the next chunk file and joins
- * the lookup list. The caller keeps its reference. */
-static void madeira_arch_save_archive(id<MTLBinaryArchive> open, unsigned n) {
-  char tmp[1200], path[1200];
-  NSError *err = nil;
-  unsigned k;
-  id<MTLBinaryArchive> a;
-  struct stat st;
-  BOOL ok;
-  if (!open || !n) return;
-  k = madeira_arch_next++;
-  snprintf(tmp, sizeof tmp, "%s/chunk-%u.tmp", madeira_arch_dir, k);
-  snprintf(path, sizeof path, "%s/chunk-%u.metalar", madeira_arch_dir, k);
-  ok = [open serializeToURL:[NSURL fileURLWithPath:[NSString stringWithUTF8String:tmp]] error:&err];
-  if (!ok || err || rename(tmp, path)) {
-    unlink(tmp);
-    fprintf(stderr, "[pso-archive] chunk %u NOT saved (%u pipelines): %s\n", k, n,
-            err ? [[err localizedDescription] UTF8String] : "rename failed");
-    return;
-  }
-  if (!stat(path, &st)) atomic_fetch_add_explicit(&madeira_arch_bytes, (unsigned long long)st.st_size, memory_order_relaxed);
-  err = nil;
-  a = madeira_arch_open_file(path, &err);
-  if (a && !err) {
-    NSArray *old;
-    os_unfair_lock_lock(&madeira_arch_lock);
-    old = madeira_arch_list;
-    madeira_arch_list = [[old arrayByAddingObject:a] retain];
-    os_unfair_lock_unlock(&madeira_arch_lock);
-    [old release];
-  }
-  [a release];
-  {
-    char what[160];
-    snprintf(what, sizeof what, "chunk %u saved, %u pipelines, %lld KB", k, n,
-             stat(path, &st) ? -1ll : (long long)(st.st_size >> 10));
-    madeira_arch_say(what);
-  }
-}
-
-/* madeira_arch_q: the queue's open archive. */
-static void madeira_arch_save(void) {
-  unsigned n = madeira_arch_open_n;
-  madeira_arch_open_n = 0;
-  madeira_arch_save_archive(madeira_arch_open, n);
-  [madeira_arch_open release];
-  madeira_arch_open = nil;
-}
-
-/* madeira_arch_q: a slot's archive, handed over when it filled up or went idle. */
-static void madeira_arch_save_handed(id<MTLBinaryArchive> open, unsigned n) {
-  dispatch_async(madeira_arch_q, ^{
-    @autoreleasepool { madeira_arch_save_archive(open, n); }
-    [open release];
-  });
-}
-
-/* madeira_arch_q: save the open archive once 10 s have passed without an add. */
-static void madeira_arch_arm(void) {
-  if (madeira_arch_timer) return;
-  madeira_arch_timer = 1;
-  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC), madeira_arch_q, ^{
-    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    int again = 0;
-    madeira_arch_timer = 0;
-    if (madeira_arch_open_n) {
-      if (now - madeira_arch_last_add >= 9500000000ull) madeira_arch_save();
-      else again = 1;
-    }
-    for (unsigned i = 0; i < MADEIRA_ARCH_SLOTS; i++) {   /* a slot in use is busy, not idle */
-      struct madeira_arch_slot *s = &madeira_arch_slots[i];
-      if (!os_unfair_lock_trylock(&s->lock)) { again = 1; continue; }
-      if (s->n && now - s->last >= 9500000000ull) {
-        @autoreleasepool { madeira_arch_save_archive(s->open, s->n); }
-        [s->open release];
-        s->open = nil;
-        s->n = 0;
-      } else if (s->n) {
-        again = 1;
-      }
-      os_unfair_lock_unlock(&s->lock);
-    }
-    if (again) madeira_arch_arm();
-  });
-}
-
-/* A pipeline the saved chunks did not have, created: add its functions to the
- * open archive. kind 0 render, 1 compute. The descriptor is copied (the copy
- * holds the functions); its lookup list is cleared. */
-static void madeira_arch_add(id descriptor, int kind) {
-  id copy;
-  if (madeira_arch_full()) return;
-  copy = [descriptor copy];
-  [copy setBinaryArchives:nil];
-  atomic_fetch_add_explicit(&madeira_arch_misses, 1, memory_order_relaxed);
-  dispatch_async(madeira_arch_q, ^{
-    @autoreleasepool {
-      NSError *err = nil;
-      BOOL ok = NO;
-      uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-      if (!madeira_arch_open && !madeira_arch_full()) {
-        MTLBinaryArchiveDescriptor *desc = [[MTLBinaryArchiveDescriptor alloc] init];
-        madeira_arch_open = [madeira_arch_device newBinaryArchiveWithDescriptor:desc error:&err];
-        [desc release];
-        err = nil;
-      }
-      if (madeira_arch_open)
-        ok = kind ? [madeira_arch_open addComputePipelineFunctionsWithDescriptor:copy error:&err]
-                  : [madeira_arch_open addRenderPipelineFunctionsWithDescriptor:copy error:&err];
-      [copy release];
-      madeira_arch_last_add = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-      if (ok && !err) {
-        atomic_fetch_add_explicit(&madeira_arch_added, 1, memory_order_relaxed);
-        atomic_fetch_add_explicit(&madeira_arch_add_ns, madeira_arch_last_add - t0, memory_order_relaxed);
-        if (++madeira_arch_open_n >= MADEIRA_ARCH_CHUNK) madeira_arch_save();
-      } else if (atomic_fetch_add_explicit(&madeira_arch_add_failed, 1, memory_order_relaxed) < 3) {
-        fprintf(stderr, "[pso-archive] an add failed: %s\n",
-                err ? [[err localizedDescription] UTF8String] : "no open archive");
-      }
-      if (madeira_arch_open_n) madeira_arch_arm();
-    }
-  });
-}
-
-/* A pipeline the saved chunks did not have: compiled once by an add to a slot's
- * archive and created from it; the pipeline (retained), or 0 with *err untouched
- * when no slot was free or the add refused it (the caller creates and queues it).
- * kind 0 render, 1 compute. */
-static obj_handle_t madeira_arch_create(id<MTLDevice> device, id descriptor, int kind, MTLPipelineOption options,
-                                        NSError **err) {
-  struct madeira_arch_slot *s = NULL;
-  obj_handle_t pso = 0;
-  NSError *e = nil;
-  BOOL ok;
-  uint64_t t0, t1, t2;
-  if (!madeira_arch_inline_on() || !madeira_arch_q || madeira_arch_full()) return 0;
-  for (unsigned i = 0; i < MADEIRA_ARCH_SLOTS && !s; i++)
-    if (os_unfair_lock_trylock(&madeira_arch_slots[i].lock)) s = &madeira_arch_slots[i];
-  if (!s) return 0;
-  if (!s->open) {
-    MTLBinaryArchiveDescriptor *desc = [[MTLBinaryArchiveDescriptor alloc] init];
-    s->open = [device newBinaryArchiveWithDescriptor:desc error:&e];
-    [desc release];
-    e = nil;
-  }
-  t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-  ok = s->open && (kind ? [s->open addComputePipelineFunctionsWithDescriptor:descriptor error:&e]
-                        : [s->open addRenderPipelineFunctionsWithDescriptor:descriptor error:&e]);
-  t1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-  if (ok && !e) {
-    [descriptor setBinaryArchives:@[ s->open ]];
-    pso = kind ? (obj_handle_t)[device newComputePipelineStateWithDescriptor:descriptor options:options
-                                                                  reflection:nil error:err]
-               : (obj_handle_t)[device newRenderPipelineStateWithDescriptor:descriptor options:options
-                                                                 reflection:nil error:err];
-    [descriptor setBinaryArchives:nil];
-    t2 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    s->last = t2;
-    if (pso) {
-      atomic_fetch_add_explicit(&madeira_arch_misses, 1, memory_order_relaxed);
-      atomic_fetch_add_explicit(&madeira_arch_inline, 1, memory_order_relaxed);
-      atomic_fetch_add_explicit(&madeira_arch_inline_add_ns, t1 - t0, memory_order_relaxed);
-      atomic_fetch_add_explicit(&madeira_arch_inline_create_ns, t2 - t1, memory_order_relaxed);
-      if (t2 - t1 > 20000000ull)   /* not taken from the archive: compiled again */
-        atomic_fetch_add_explicit(&madeira_arch_inline_slow, 1, memory_order_relaxed);
-      if (++s->n >= MADEIRA_ARCH_CHUNK) {
-        madeira_arch_save_handed(s->open, s->n);   /* the queue takes the reference */
-        s->open = nil;
-        s->n = 0;
-      }
-    }
-  } else if (atomic_fetch_add_explicit(&madeira_arch_add_failed, 1, memory_order_relaxed) < 3) {
-    fprintf(stderr, "[pso-archive] an inline add failed: %s\n",
-            e ? [[e localizedDescription] UTF8String] : "no open archive");
-  }
-  os_unfair_lock_unlock(&s->lock);
-  if (pso) dispatch_async(madeira_arch_q, ^{ madeira_arch_arm(); });
-  return pso;
 }
 
 static NTSTATUS
@@ -1775,29 +2351,16 @@ _MTLDevice_newComputePipelineState(void *obj) {
                                                     count:info->num_binary_archives_for_lookup];
   MTLPipelineOption options =
       info->fail_on_binary_archive_miss ? MTLPipelineOptionFailOnBinaryArchiveMiss : MTLPipelineOptionNone;
-  NSArray *madeira_arch = descriptor.binaryArchives ? nil : madeira_arch_lookup(device);
-  params->ret_pso = 0;
-  if (madeira_arch.count) {   /* pso-archive: the saved chunks first */
-    descriptor.binaryArchives = madeira_arch;
-    params->ret_pso = (obj_handle_t)[device
-        newComputePipelineStateWithDescriptor:descriptor
-                                      options:(MTLPipelineOption)(options | MTLPipelineOptionFailOnBinaryArchiveMiss)
-                                   reflection:nil
-                                        error:&err];
-    descriptor.binaryArchives = nil;
-    if (params->ret_pso) madeira_arch_note_hit();
-    else err = NULL;
-  }
-  if (!params->ret_pso && madeira_arch)
-    params->ret_pso = madeira_arch_create(device, descriptor, 1, options, &err);
-  if (!params->ret_pso) {
-    err = NULL;
+  if (!descriptor.binaryArchives && !info->fail_on_binary_archive_miss) {
+    deck_arch_global_auto_init_if_needed();
+    params->ret_pso = (obj_handle_t)deck_arch_new_compute_pso(
+        deck_arch_global(), device, descriptor, options, &err);
+  } else {
     params->ret_pso =
         (obj_handle_t)[device newComputePipelineStateWithDescriptor:descriptor options:options reflection:nil error:&err];
-    if (madeira_arch && params->ret_pso && !err) madeira_arch_add(descriptor, 1);
   }
-  [madeira_arch release];
   params->ret_error = (obj_handle_t)err;
+  madeira_gt_note_pso(params->ret_pso, info->compute_function);   /* madeira-bcd: gpu trace */
   if (!err && info->binary_archive_for_serialization) {
     [(id<MTLBinaryArchive>)info->binary_archive_for_serialization addComputePipelineFunctionsWithDescriptor:descriptor
                                                                                                       error:&err];
@@ -1936,7 +2499,24 @@ _MTLCommandBuffer_renderCommandEncoder(void *obj) {
   descriptor.renderTargetWidth = info->render_target_width;
   descriptor.visibilityResultBuffer = (id<MTLBuffer>)info->visibility_buffer;
 
+  if (madeira_rp_load_on()) {   /* madeira-bcd: gpu trace -- MADEIRA_RP_LOAD experiment */
+    for (unsigned i = 0; i < 8; i++) {
+      MTLRenderPassColorAttachmentDescriptor *a = descriptor.colorAttachments[i];
+      if (!a.texture || a.texture.storageMode == MTLStorageModeMemoryless) continue;
+      if (a.loadAction == MTLLoadActionDontCare) a.loadAction = MTLLoadActionLoad;
+      if (a.storeAction == MTLStoreActionDontCare) a.storeAction = MTLStoreActionStore;
+    }
+    if (descriptor.depthAttachment.texture && descriptor.depthAttachment.texture.storageMode != MTLStorageModeMemoryless) {
+      if (descriptor.depthAttachment.loadAction == MTLLoadActionDontCare) descriptor.depthAttachment.loadAction = MTLLoadActionLoad;
+      if (descriptor.depthAttachment.storeAction == MTLStoreActionDontCare) descriptor.depthAttachment.storeAction = MTLStoreActionStore;
+    }
+    if (descriptor.stencilAttachment.texture && descriptor.stencilAttachment.texture.storageMode != MTLStorageModeMemoryless) {
+      if (descriptor.stencilAttachment.loadAction == MTLLoadActionDontCare) descriptor.stencilAttachment.loadAction = MTLLoadActionLoad;
+      if (descriptor.stencilAttachment.storeAction == MTLStoreActionDontCare) descriptor.stencilAttachment.storeAction = MTLStoreActionStore;
+    }
+  }
   params->ret = (obj_handle_t)[(id<MTLCommandBuffer>)params->handle renderCommandEncoderWithDescriptor:descriptor];
+  madeira_gt_render_pass(info, params->ret);   /* madeira-bcd: gpu trace */
 
   /* Count realized native passes, including clears and the final present.
    * No new PE ABI or emulated hot-path counters are needed. */
@@ -1972,6 +2552,7 @@ _MTLCommandEncoder_endEncoding(void *obj) {
     wmtr_call(RM_OP_END_ENCODING, &a, sizeof a, 0, 0, 0);
     return STATUS_SUCCESS;
   }
+  madeira_gt_end_encoder(params->handle);   /* madeira-bcd: gpu trace */
   [(id<MTLCommandEncoder>)params->handle endEncoding];
   return STATUS_SUCCESS;
 }
@@ -2079,31 +2660,19 @@ _MTLDevice_newRenderPipelineState(void *obj) {
   NSError *err = NULL;
   MTLPipelineOption options =
       info->fail_on_binary_archive_miss ? MTLPipelineOptionFailOnBinaryArchiveMiss : MTLPipelineOptionNone;
-  NSArray *madeira_arch = descriptor.binaryArchives ? nil : madeira_arch_lookup((id<MTLDevice>)params->device);
-  params->ret_pso = 0;
-  if (madeira_arch.count) {   /* pso-archive: the saved chunks first */
-    descriptor.binaryArchives = madeira_arch;
-    params->ret_pso = (obj_handle_t)[(id<MTLDevice>)params->device
-        newRenderPipelineStateWithDescriptor:descriptor
-                                     options:(MTLPipelineOption)(options | MTLPipelineOptionFailOnBinaryArchiveMiss)
-                                  reflection:nil
-                                       error:&err];
-    descriptor.binaryArchives = nil;
-    if (params->ret_pso) madeira_arch_note_hit();
-    else err = NULL;
-  }
-  if (!params->ret_pso && madeira_arch)
-    params->ret_pso = madeira_arch_create((id<MTLDevice>)params->device, descriptor, 0, options, &err);
-  if (!params->ret_pso) {
-    err = NULL;
+  if (!descriptor.binaryArchives && !info->fail_on_binary_archive_miss) {
+    deck_arch_global_auto_init_if_needed();
+    params->ret_pso = (obj_handle_t)deck_arch_new_render_pso(
+        deck_arch_global(), (id<MTLDevice>)params->device, descriptor, options,
+        info->logic_operation_enabled ? 1 : 0, &err);
+  } else {
     params->ret_pso = (obj_handle_t)[(id<MTLDevice>)params->device newRenderPipelineStateWithDescriptor:descriptor
                                                                                                 options:options
                                                                                              reflection:nil
                                                                                                   error:&err];
-    if (madeira_arch && params->ret_pso && !err) madeira_arch_add(descriptor, 0);
   }
-  [madeira_arch release];
   params->ret_error = (obj_handle_t)err;
+  madeira_gt_note_pso(params->ret_pso, info->fragment_function);   /* madeira-bcd: gpu trace */
   if (!err && info->binary_archive_for_serialization) {
     [(id<MTLBinaryArchive>)info->binary_archive_for_serialization addRenderPipelineFunctionsWithDescriptor:descriptor
                                                                                                      error:&err];
@@ -2198,31 +2767,19 @@ _MTLDevice_newRenderPipelineStateVD(void *obj) {
   NSError *err = NULL;
   MTLPipelineOption options =
       info->fail_on_binary_archive_miss ? MTLPipelineOptionFailOnBinaryArchiveMiss : MTLPipelineOptionNone;
-  NSArray *madeira_arch = descriptor.binaryArchives ? nil : madeira_arch_lookup((id<MTLDevice>)params->device);
-  params->ret_pso = 0;
-  if (madeira_arch.count) {   /* pso-archive: the saved chunks first */
-    descriptor.binaryArchives = madeira_arch;
-    params->ret_pso = (obj_handle_t)[(id<MTLDevice>)params->device
-        newRenderPipelineStateWithDescriptor:descriptor
-                                     options:(MTLPipelineOption)(options | MTLPipelineOptionFailOnBinaryArchiveMiss)
-                                  reflection:nil
-                                       error:&err];
-    descriptor.binaryArchives = nil;
-    if (params->ret_pso) madeira_arch_note_hit();
-    else err = NULL;
-  }
-  if (!params->ret_pso && madeira_arch)
-    params->ret_pso = madeira_arch_create((id<MTLDevice>)params->device, descriptor, 0, options, &err);
-  if (!params->ret_pso) {
-    err = NULL;
+  if (!descriptor.binaryArchives && !info->fail_on_binary_archive_miss) {
+    deck_arch_global_auto_init_if_needed();
+    params->ret_pso = (obj_handle_t)deck_arch_new_render_pso(
+        deck_arch_global(), (id<MTLDevice>)params->device, descriptor, options,
+        info->logic_operation_enabled ? 1 : 0, &err);
+  } else {
     params->ret_pso = (obj_handle_t)[(id<MTLDevice>)params->device newRenderPipelineStateWithDescriptor:descriptor
                                                                                                 options:options
                                                                                              reflection:nil
                                                                                                   error:&err];
-    if (madeira_arch && params->ret_pso && !err) madeira_arch_add(descriptor, 0);
   }
-  [madeira_arch release];
   params->ret_error = (obj_handle_t)err;
+  madeira_gt_note_pso(params->ret_pso, info->fragment_function);   /* madeira-bcd: gpu trace */
   if (!err && info->binary_archive_for_serialization) {
     [(id<MTLBinaryArchive>)info->binary_archive_for_serialization addRenderPipelineFunctionsWithDescriptor:descriptor
                                                                                                      error:&err];
@@ -2577,6 +3134,159 @@ static uint32_t wmt_blit_cmd_size(unsigned type) {
     }
 }
 
+/* madeira-bcd: probe safe read (tools/patch-winemetal-probe-safe-read.py) */
+#include <mach/mach.h>
+#include <math.h>
+static int madeira_probe_read(void *out, const void *src, size_t n) {
+  vm_size_t got = 0;
+  kern_return_t kr = vm_read_overwrite(mach_task_self(), (vm_address_t)src, (vm_size_t)n,
+                                       (vm_address_t)out, &got);
+  if (kr == KERN_SUCCESS && got == n) return 1;
+  static unsigned told;
+  if (told++ < 8)
+    fprintf(stderr, "[rb-probe] madeira-bcd readback value unreadable (kr=%d): the game freed that memory; "
+                    "not read\n", (int)kr);
+  float *f = out;
+  for (size_t i = 0; i < n / sizeof(float); i++) f[i] = NAN;
+  return 0;
+}
+/* madeira-bcd: luminance probe (tools/patch-winemetal-lum-probe.py) */
+#include <pthread.h>
+#include <time.h>
+static int madeira_lum_probe_on(void) {
+  static int on = -1;
+  if (on < 0) {
+    const char *e = getenv("MADEIRA_LUM_PROBE");
+    on = !(e && e[0] == '0');
+    fprintf(stderr, "[lum-readback] madeira-bcd luminance probe %s (MADEIRA_LUM_PROBE)\n", on ? "on" : "off");
+  }
+  return on;
+}
+static int madeira_is_f32(MTLPixelFormat pf) {
+  return pf == MTLPixelFormatR32Float || pf == MTLPixelFormatRG32Float || pf == MTLPixelFormatRGBA32Float;
+}
+static void madeira_lum_note_copy(id<MTLTexture> src, id<MTLBuffer> dst, uint64_t offset,
+                                  unsigned level, unsigned w, unsigned h) {
+  static id<MTLBuffer> prev_buf;
+  static uint64_t prev_off;
+  static unsigned prev_level, prev_w, prev_h, n;
+  static MTLPixelFormat prev_pf;
+  static struct timespec last;
+  static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+  pthread_mutex_lock(&lock);
+  if (prev_buf) {
+    const uint8_t *base = (const uint8_t *)[prev_buf contents];
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    double dt = (now.tv_sec - last.tv_sec) + (now.tv_nsec - last.tv_nsec) / 1e9;
+    n++;
+    if (base && prev_off + 16 <= [prev_buf length] && (dt >= 0.5 || n <= 4)) {
+      float v[4];
+      madeira_probe_read(v, base + prev_off, sizeof v);
+      unsigned comps = prev_pf == MTLPixelFormatR32Float ? 1 : prev_pf == MTLPixelFormatRG32Float ? 2 : 4;
+      fprintf(stderr, "[lum-readback] madeira-bcd #%u fmt %lu level %u %ux%u -> %g %g %g %g (%u comps)\n",
+              n, (unsigned long)prev_pf, prev_level, prev_w, prev_h, v[0], v[1], v[2], v[3], comps);
+      last = now;
+    }
+    [prev_buf release];
+    prev_buf = nil;
+  }
+  prev_buf = [dst retain];
+  prev_off = offset;
+  prev_level = level; prev_w = w; prev_h = h;
+  prev_pf = src.pixelFormat;
+  pthread_mutex_unlock(&lock);
+}
+
+/* madeira-bcd: readback census (tools/patch-winemetal-readback-census.py) */
+struct madeira_rb_key { unsigned long fmt; unsigned w, h, level; unsigned long count; };
+static pthread_mutex_t madeira_rb_lock = PTHREAD_MUTEX_INITIALIZER;
+static int madeira_rb_due(struct timespec *last) {
+  struct timespec now;
+  clock_gettime(CLOCK_MONOTONIC, &now);
+  if ((now.tv_sec - last->tv_sec) + (now.tv_nsec - last->tv_nsec) / 1e9 < 0.5) return 0;
+  *last = now;
+  return 1;
+}
+static void madeira_rb_tex(id<MTLTexture> src, unsigned level, unsigned w, unsigned h,
+                           id<MTLBuffer> dst, uint64_t offset) {
+  static struct madeira_rb_key keys[64];
+  static unsigned nkeys;
+  static unsigned long total;
+  static id<MTLBuffer> prev; static uint64_t prev_off; static struct madeira_rb_key prev_key;
+  static struct timespec last;
+  unsigned long fmt = (unsigned long)src.pixelFormat;
+  pthread_mutex_lock(&madeira_rb_lock);
+  total++;
+  unsigned i;
+  for (i = 0; i < nkeys; i++)
+    if (keys[i].fmt == fmt && keys[i].w == w && keys[i].h == h && keys[i].level == level) break;
+  if (i == nkeys && nkeys < 64) {
+    keys[nkeys] = (struct madeira_rb_key){fmt, w, h, level, 0};
+    fprintf(stderr, "[rb-tex] madeira-bcd new readback #%lu: fmt %lu %ux%u level %u (texture %lux%lu, %lu mips)\n",
+            total, fmt, w, h, level, (unsigned long)src.width, (unsigned long)src.height,
+            (unsigned long)src.mipmapLevelCount);
+    nkeys++;
+  }
+  if (i < nkeys) keys[i].count++;
+  if ((total & 1023) == 0) {
+    unsigned char done[64] = {0};
+    fprintf(stderr, "[rb-tex] madeira-bcd %lu readbacks, most frequent:", total);
+    for (unsigned k = 0; k < 6; k++) {
+      unsigned best = nkeys;
+      for (unsigned j = 0; j < nkeys; j++)
+        if (!done[j] && keys[j].count && (best == nkeys || keys[j].count > keys[best].count)) best = j;
+      if (best == nkeys) break;
+      done[best] = 1;
+      fprintf(stderr, " [fmt %lu %ux%u L%u x%lu]", keys[best].fmt, keys[best].w, keys[best].h,
+              keys[best].level, keys[best].count);
+    }
+    fprintf(stderr, "\n");
+  }
+  if (w * h <= 64) {
+    if (prev) {
+      const uint8_t *base = (const uint8_t *)[prev contents];
+      if (base && prev_off + 16 <= [prev length] && madeira_rb_due(&last)) {
+        float f[4]; uint32_t u[4];
+        madeira_probe_read(f, base + prev_off, 16); memcpy(u, f, 16);
+        fprintf(stderr, "[rb-tex] madeira-bcd value fmt %lu %ux%u L%u -> %g %g %g %g | %08x %08x %08x %08x\n",
+                prev_key.fmt, prev_key.w, prev_key.h, prev_key.level, f[0], f[1], f[2], f[3], u[0], u[1], u[2], u[3]);
+      }
+      [prev release];
+    }
+    prev = [dst retain]; prev_off = offset;
+    prev_key = (struct madeira_rb_key){fmt, w, h, level, 0};
+  }
+  pthread_mutex_unlock(&madeira_rb_lock);
+}
+static void madeira_rb_buf(id<MTLBuffer> dst, uint64_t offset, uint64_t length) {
+  static id<MTLBuffer> prev; static uint64_t prev_off, prev_len;
+  static unsigned long lens[16], counts[16];
+  static unsigned nlens;
+  static struct timespec last;
+  if (length > 256 || dst.storageMode != MTLStorageModeShared) return;
+  pthread_mutex_lock(&madeira_rb_lock);
+  unsigned i;
+  for (i = 0; i < nlens && lens[i] != length; i++) {}
+  if (i == nlens && nlens < 16) {
+    lens[nlens] = length; counts[nlens] = 0; nlens++;
+    fprintf(stderr, "[rb-buf] madeira-bcd new small readback: %llu bytes\n", (unsigned long long)length);
+  }
+  if (i < nlens) counts[i]++;
+  if (prev) {
+    const uint8_t *base = (const uint8_t *)[prev contents];
+    if (base && prev_off + 32 <= [prev length] && madeira_rb_due(&last)) {
+      float f[8];
+      madeira_probe_read(f, base + prev_off, 32);
+      fprintf(stderr, "[rb-buf] madeira-bcd value %llu bytes -> %g %g %g %g %g %g %g %g\n",
+              (unsigned long long)prev_len, f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7]);
+    }
+    [prev release];
+  }
+  prev = [dst retain]; prev_off = offset; prev_len = length;
+  pthread_mutex_unlock(&madeira_rb_lock);
+}
+
 static NTSTATUS
 _MTLBlitCommandEncoder_encodeCommands(void *obj) {
   struct unixcall_generic_obj_cmd_noret *params = obj;
@@ -2623,6 +3333,7 @@ _MTLBlitCommandEncoder_encodeCommands(void *obj) {
   }
   wmt_census_batch(next, 2);
   id<MTLBlitCommandEncoder> encoder = (id<MTLBlitCommandEncoder>)params->encoder;
+  if (madeira_gt_tracing) madeira_gt_walk(2, params->encoder, next);   /* madeira-bcd: gpu trace */
   while (next) {
     switch ((enum WMTBlitCommandType)next->type) {
     default:
@@ -2631,6 +3342,9 @@ _MTLBlitCommandEncoder_encodeCommands(void *obj) {
     case WMTBlitCommandCopyFromBufferToBuffer: {
       struct wmtcmd_blit_copy_from_buffer_to_buffer *body = (struct wmtcmd_blit_copy_from_buffer_to_buffer *)next;
       wmt_stale_check(body->src, "blit copy src"); wmt_stale_check(body->dst, "blit copy dst");
+      if (madeira_lum_probe_on())   /* madeira-bcd: readback census */
+        madeira_rb_buf((id<MTLBuffer>)body->dst, body->dst_offset, body->copy_length);
+      madeira_gt_note_bufcopy(body->src, body->src_offset, body->dst, body->dst_offset, body->copy_length);   /* madeira-bcd: gpu trace */
       [encoder copyFromBuffer:(id<MTLBuffer>)body->src
                  sourceOffset:body->src_offset
                      toBuffer:(id<MTLBuffer>)body->dst
@@ -2670,6 +3384,13 @@ _MTLBlitCommandEncoder_encodeCommands(void *obj) {
        * (all-zero DepthTarget files in ph-rdr55). */
       if (!body->options && !texture_upload_pitch_ok(src, body->size.width, body->bytes_per_row))
         break;
+      if (madeira_lum_probe_on() && madeira_is_f32(src.pixelFormat) && body->size.width <= 4 &&
+          body->size.height <= 4 && body->size.depth <= 1)   /* madeira-bcd: luminance probe */
+        madeira_lum_note_copy(src, (id<MTLBuffer>)body->dst, body->offset, (unsigned)body->level,
+                              (unsigned)body->size.width, (unsigned)body->size.height);
+      if (madeira_lum_probe_on())   /* madeira-bcd: readback census */
+        madeira_rb_tex(src, (unsigned)body->level, (unsigned)body->size.width, (unsigned)body->size.height,
+                       (id<MTLBuffer>)body->dst, body->offset);
       [encoder copyFromTexture:src
                        sourceSlice:body->slice
                        sourceLevel:body->level
@@ -2697,6 +3418,14 @@ _MTLBlitCommandEncoder_encodeCommands(void *obj) {
     }
     case WMTBlitCommandGenerateMipmaps: {
       struct wmtcmd_blit_generate_mipmaps *body = (struct wmtcmd_blit_generate_mipmaps *)next;
+      if (madeira_lum_probe_on()) {   /* madeira-bcd: luminance probe */
+        id<MTLTexture> t = (id<MTLTexture>)body->texture;
+        static unsigned f32_mips;
+        if (madeira_is_f32(t.pixelFormat) && (++f32_mips <= 8 || (f32_mips & 511) == 0))
+          fprintf(stderr, "[f32-mipgen] madeira-bcd GenerateMips #%u fmt %lu %lux%lu levels %lu\n", f32_mips,
+                  (unsigned long)t.pixelFormat, (unsigned long)t.width, (unsigned long)t.height,
+                  (unsigned long)t.mipmapLevelCount);
+      }
       [encoder generateMipmapsForTexture:(id<MTLTexture>)body->texture];
       break;
     }
@@ -2802,6 +3531,7 @@ _MTLComputeCommandEncoder_encodeCommands(void *obj) {
   const struct wmtcmd_base *next = params->cmd_head.ptr;
   wmt_census_batch(next, 1);
   id<MTLComputeCommandEncoder> encoder = (id<MTLComputeCommandEncoder>)params->encoder;
+  if (madeira_gt_tracing) madeira_gt_walk(1, params->encoder, next);   /* madeira-bcd: gpu trace */
   MTLSize threadgroup_size = {0, 0, 0};
   while (next) {
     switch ((enum WMTComputeCommandType)next->type) {
@@ -2960,6 +3690,7 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
   wmt_shadow_batch(next);
   wmt_census_batch(next, 0);
   id<MTLRenderCommandEncoder> encoder = (id<MTLRenderCommandEncoder>)params->encoder;
+  if (madeira_gt_tracing) madeira_gt_walk(0, params->encoder, next);   /* madeira-bcd: gpu trace */
   while (next) {
     switch ((enum WMTRenderCommandType)next->type) {
     default:
@@ -3435,8 +4166,31 @@ static _Atomic uint64_t g_madeira_present_count = 0;
  * IndexedIndirect} cases of the render-command processor.
  * Forward-declared near top of file; definition lives here. */
 
+/* madeira-bcd frames made (tools/patch-winemetal-frames-made.py): a frame made by frame generation and shown besides the game's own
+ * goes into the app's ring of frames made (app/Madeira/BCDFrameRing.c), never into the frame ring, so the HUD writes "15+15" and the
+ * frame times and lows stay the game's. MadeiraCtl op 31 marks the calling thread's next present as one (DXMT's Lossless Scaling, the
+ * Direct3D 12 bridge); VideoToolbox's and MetalFX's pictures are counted where they are shown. */
+static __thread int t_madeira_made_next;
+static inline int madeira_made_next_take(void) {
+  int v = t_madeira_made_next;
+  t_madeira_made_next = 0;
+  return v;
+}
+static void madeira_made_note(unsigned n) {
+  extern void bcd_frame_made_push_n(uint32_t count) __attribute__((weak_import));
+  if (n && bcd_frame_made_push_n)
+    bcd_frame_made_push_n(n);
+}
+
 static inline void madeira_log_present_cadence(const char *path, double after) {
   uint64_t n = atomic_fetch_add_explicit(&g_madeira_present_count, 1, memory_order_relaxed) + 1;
+  {   /* madeira-bcd frame ring (tools/patch-winemetal-frame-ring.py): when this Present happened, for the HUD and the session summary */
+    extern void bcd_frame_ring_push(void) __attribute__((weak_import));
+    if (madeira_made_next_take())   /* madeira-bcd frames made: a frame frame generation made (op 31), not the game's */
+      madeira_made_note(1);
+    else if (bcd_frame_ring_push)
+      bcd_frame_ring_push();
+  }
   /* iOS-Madeira quiet mode: counter always ticks (FPS overlay reads it);
    * only the log line is suppressed. At RAW rates this line fires 100+
    * times/s — real I/O + heat. */
@@ -3496,7 +4250,13 @@ static inline void madeira_log_present_cadence(const char *path, double after) {
 /* iOS-Madeira 2026-05-18: exposed for SwiftUI FPS overlay. Reads the
  * atomic counter on the calling thread (typically a 100ms Swift Timer). */
 uint64_t madeira_get_present_count(void) {
-  return atomic_load_explicit(&g_madeira_present_count, memory_order_relaxed);
+  uint64_t n = atomic_load_explicit(&g_madeira_present_count, memory_order_relaxed);
+  {   /* madeira-bcd gl present (tools/patch-winemetal-gl-present.py): the frames the winios OpenGL presenter put on screen */
+    extern uint64_t madeira_gl_present_count(void) __attribute__((weak_import));
+    if (madeira_gl_present_count)
+      n += madeira_gl_present_count();
+  }
+  return n;
 }
 
 /* NOTE (2026-07-03): a presented-handler probe lived here during the
@@ -3630,11 +4390,261 @@ static unsigned long long madeira_present_limit_to(double period_s) {
  * (motionVectorScale, default 1) and MADEIRA_FRAMEGEN_MVSIGN (-1 flips the
  * vectors) tune it. The FPS caps do not apply while it is on (RAW keeps its
  * own path): the game's own rate is what gets doubled. */
+/* madeira-bcd: frame generation, live control (tools/patch-winemetal-framegen-live.py).
+ *
+ * The switch the game started with (MADEIRA_FRAMEGEN) stays what it was. Added:
+ *  - madeira_fgl_set(): the app's in-game menu turns frame generation on and off while the game runs;
+ *  - the interpolator and textures of the size before are kept as a spare (a picture that alternates between two
+ *    sizes built an interpolator each time; rounds 624/626);
+ *  - with MADEIRA_PRESENT_FX=1 (off by default) or their own keys: the path never waits for its extra drawable
+ *    (MADEIRA_FRAMEGEN_GATE), pauses while the GPU is full (MADEIRA_FRAMEGEN_GPU_GUARD, a percentage) and takes only
+ *    160 ms, not 66 ms, for a stall (MADEIRA_FRAMEGEN_STALL_MS).
+ * The drawable gate, the screen-rate gate and the slow-game limits follow Porthole's patches 0135 to 0138
+ * (https://github.com/tylerkaska112/Porthole, GPL-3.0-or-later, copyright 2026 The Porthole authors), modified for
+ * BCD in November 2026. */
+static int g_fg_on;                           /* defined below, as before: what MADEIRA_FRAMEGEN said when a present first asked */
+
+static _Atomic int g_fgl_want = -1;           /* the app's switch: -1 = as the game started, 0 = off, 1 = on */
+static _Atomic int g_fgl_measure;             /* 1 = run the interpolator, show nothing extra */
+static _Atomic int g_fgl_guard_set = -1;      /* the app's GPU guard percentage; -1 = the key or the default */
+static _Atomic int g_fgl_inflight;            /* frames presented by this path and not on the screen yet */
+static _Atomic int g_fgl_track_gen;           /* raised when the count above is started again */
+static _Atomic int g_fgl_ran;                 /* the path may hold an interpolator and textures */
+static _Atomic int g_fgl_revive;              /* switched on from the menu: a path that gave up tries once more */
+
+static int madeira_fgl_env_int(const char *name, int dflt) {
+  const char *e = getenv(name);
+  return (e && *e) ? atoi(e) : dflt;
+}
+/* MADEIRA_PRESENT_FX=1: the new present path and its defaults. Read when a session's presents first ask; madeira_fgl_session_reset
+ * (below) clears the readings when the session ends, so a later game of the same app run reads its own. */
+static int g_fgl_env_mode = -1, g_fgl_env_gate = -1, g_fgl_env_guard = -1;
+static double g_fgl_env_stall = -1.0;
+static int madeira_fgl_mode(void) {
+  if (g_fgl_env_mode < 0) g_fgl_env_mode = madeira_fgl_env_int("MADEIRA_PRESENT_FX", 0) > 0 ? 1 : 0;
+  return g_fgl_env_mode;
+}
+static int madeira_fgl_gate_on(void) {
+  if (g_fgl_env_gate < 0) g_fgl_env_gate = madeira_fgl_env_int("MADEIRA_FRAMEGEN_GATE", madeira_fgl_mode()) > 0 ? 1 : 0;
+  return g_fgl_env_gate;
+}
+/* fgl-pure-begin: plain C, no Metal (tests/host/check-framegen-live.py compiles these on the host) */
+/* The GPU guard's limit from its key: 0 = off, 1 = the default (95), otherwise 50 to 100. */
+static int madeira_fgl_guard_clamp(int v) {
+  return v <= 0 ? 0 : v == 1 ? 95 : v < 50 ? 50 : v > 100 ? 100 : v;
+}
+/* What a frame longer than this is: a stall (the history is dropped). 34 to 500 ms. */
+static double madeira_fgl_stall_clamp(int ms, int mode) {
+  if (ms <= 0) return mode ? 0.16 : 1.0 / 15.0;
+  if (ms < 34) ms = 34;
+  if (ms > 500) ms = 500;
+  return ms / 1000.0;
+}
+/* May this frame get a generated twin? inflight: frames presented and not on the screen yet; maxd: the layer's
+ * drawables; need: how many the path must be able to hold besides those (3 = the one on the screen, the game's own
+ * and the extra one; 2 when the game's own is taken later); dt: the game's frame time; hz: what the screen is held at
+ * (0 = not known). 1 = yes, 0 = the screen cannot show two per game frame, -1 = no drawable free. */
+static int madeira_fgl_gate_decide(int inflight, int maxd, int need, double dt, double hz) {
+  if (hz > 0 && dt > 0 && dt < 1.9 / hz) return 0;
+  if (maxd < 2) maxd = 2;
+  if (inflight < 0) inflight = 0;
+  if (inflight + need > maxd) return -1;
+  return 1;
+}
+struct madeira_fgl_guard {
+  uint64_t win_ns, win_busy_ns;        /* where the running one-second window began */
+  unsigned long long win_gen;
+  int started, paused, full_n, calm_n, first_paused_win;
+  double busy, busy_at_pause, cost;    /* the last window's busy share; the share when it paused; what generation took */
+  uint64_t paused_ns, resumed_ns, hold_ns;
+  unsigned long long pauses;
+};
+/* One step of the GPU guard. pct: the limit (0 = off); now_ns: a monotonic clock; busy_ns: the GPU's busy time so
+ * far; generated: frames generated so far. Returns 1 while generation is paused. Windows are one second long:
+ * three in a row at or over the limit with generation running pause it; paused, the first window tells what the
+ * generated frames took (at least 5 points), and it comes back after three windows with room for that share and ten
+ * points more, but not before the hold time is over (10 s; doubled, up to 5 min, when the pause follows a resume
+ * within 30 s). After six hold times (a minute at least) a GPU that is merely not full is enough: one try. */
+static int madeira_fgl_guard_step(struct madeira_fgl_guard *g, int pct, uint64_t now_ns, uint64_t busy_ns,
+                                  unsigned long long generated) {
+  uint64_t el;
+  double busy, limit;
+  if (pct <= 0) { g->paused = 0; g->started = 0; g->full_n = g->calm_n = 0; return 0; }
+  if (!g->started) { g->started = 1; g->win_ns = now_ns; g->win_busy_ns = busy_ns; g->win_gen = generated; return g->paused; }
+  el = now_ns - g->win_ns;
+  if (el < 1000000000ull) return g->paused;
+  busy = busy_ns > g->win_busy_ns ? (double)(busy_ns - g->win_busy_ns) / (double)el : 0.0;
+  if (busy > 1.0) busy = 1.0;
+  limit = pct >= 100 ? 0.995 : pct / 100.0;
+  if (!g->paused) {
+    if (generated > g->win_gen && busy >= limit) g->full_n++; else g->full_n = 0;
+    if (g->full_n >= 3) {
+      g->hold_ns = (g->resumed_ns && now_ns - g->resumed_ns < 30000000000ull && g->hold_ns)
+                   ? (g->hold_ns * 2 > 300000000000ull ? 300000000000ull : g->hold_ns * 2) : 10000000000ull;
+      g->paused = 1; g->pauses++; g->paused_ns = now_ns; g->busy_at_pause = busy;
+      g->cost = 0.05; g->first_paused_win = 1; g->full_n = g->calm_n = 0;
+    }
+  } else {
+    if (g->first_paused_win) {
+      g->first_paused_win = 0;
+      if (g->busy_at_pause - busy > g->cost) g->cost = g->busy_at_pause - busy;
+    }
+    /* room for what generation took and ten points more; or, as a probe after six hold times (a minute at least), a
+     * GPU that is simply not full: the share measured above also holds whatever else changed in that second */
+    if (busy + g->cost + 0.10 <= limit ||
+        (busy + 0.15 <= limit && now_ns - g->paused_ns >= (g->hold_ns * 6 > 60000000000ull ? g->hold_ns * 6 : 60000000000ull)))
+      g->calm_n++;
+    else
+      g->calm_n = 0;
+    if (g->calm_n >= 3 && now_ns - g->paused_ns >= g->hold_ns) {
+      g->paused = 0; g->resumed_ns = now_ns; g->full_n = g->calm_n = 0;
+    }
+  }
+  g->busy = busy; g->win_ns = now_ns; g->win_busy_ns = busy_ns; g->win_gen = generated;
+  return g->paused;
+}
+/* Interpolator builds: 1 = too many (the ninth within 10 s of the first of the last eight): no build now, and none
+ * for 10 s. ring: the times of the last eight builds. */
+static int madeira_fgl_storm_step(uint64_t ring[8], unsigned *n, uint64_t *until_ns, uint64_t now_ns) {
+  if (*until_ns && now_ns < *until_ns) return 1;
+  if (*n >= 8 && now_ns - ring[*n % 8] < 10000000000ull) {
+    *until_ns = now_ns + 10000000000ull;
+    *n = 0;
+    return 1;
+  }
+  ring[*n % 8] = now_ns;
+  (*n)++;
+  return 0;
+}
+/* fgl-pure-end */
+static int madeira_fgl_guard_percent(void) {
+  int live = atomic_load_explicit(&g_fgl_guard_set, memory_order_relaxed);
+  if (live >= 0) return live;
+  if (g_fgl_env_guard < 0) g_fgl_env_guard = madeira_fgl_guard_clamp(madeira_fgl_env_int("MADEIRA_FRAMEGEN_GPU_GUARD", madeira_fgl_mode() ? 95 : 0));
+  return g_fgl_env_guard;
+}
+static double madeira_fgl_stall_s(void) {
+  if (g_fgl_env_stall < 0) g_fgl_env_stall = madeira_fgl_stall_clamp(madeira_fgl_env_int("MADEIRA_FRAMEGEN_STALL_MS", 0), madeira_fgl_mode());
+  return g_fgl_env_stall;
+}
+/* The app, when a session has ended (BCDFrameGenLive.sessionEnded; no present runs then): the keys' readings and the in-game menu's
+ * switches go, so the next session of the same app run (MADEIRA_ONE_SESSION_PER_RUN = 0) reads its own game's keys, MADEIRA_FRAMEGEN
+ * included, as WineProcessBridge.m's end of a session already unsets them. With one session per app run, the default, it changes
+ * nothing: no later present reads them. */
+static void deck_ext_pressure_reset(void);
+
+void madeira_fgl_session_reset(void) {
+  deck_ext_pressure_reset();
+  g_fgl_env_mode = -1; g_fgl_env_gate = -1; g_fgl_env_guard = -1; g_fgl_env_stall = -1.0;
+  g_fg_on = -1;
+  atomic_store_explicit(&g_fgl_want, -1, memory_order_relaxed);
+  atomic_store_explicit(&g_fgl_guard_set, -1, memory_order_relaxed);
+  atomic_store_explicit(&g_fgl_measure, 0, memory_order_relaxed);
+}
+static int madeira_fgl_measuring(void) { return atomic_load_explicit(&g_fgl_measure, memory_order_relaxed); }
+/* The two-second line and the gates' own log lines: only where something of this patch is switched on. */
+static int madeira_fgl_verbose(void) {
+  return madeira_fgl_mode() || madeira_fgl_gate_on() || madeira_fgl_guard_percent() > 0 ||
+         atomic_load_explicit(&g_fgl_want, memory_order_relaxed) >= 0;
+}
+
+static struct {
+  unsigned long long skip_rate, skip_flight, skip_guard, measured, leak_resets;   /* since the last line */
+  uint64_t stat_abs, refuse_abs;
+  unsigned long long stat_frames, stat_gen0, stat_lines;
+  struct madeira_fgl_guard guard;
+  uint64_t build_ring[8], storm_until_ns;
+  unsigned build_n;
+  unsigned long long builds, swaps, storms;
+  int reset_history, fbo_asked;
+} g_fgl;
+/* What the menu reads (madeira_fgl_status): plain values the present thread writes once a second. */
+static struct {
+  volatile int state, width, height;
+  volatile double game_fps, generated_fps, gpu_busy;
+} g_fgl_pub;
+
+/* What is in force now (1 or 0). It never makes the present path's own first reading of MADEIRA_FRAMEGEN happen early (the app may ask
+ * before a game's settings are exported): until a present has asked, the variable is read as it is now and not kept. */
+int madeira_fgl_get(void) {
+  int live = atomic_load_explicit(&g_fgl_want, memory_order_relaxed);
+  const char *e;
+  if (live >= 0) return live;
+  if (g_fg_on >= 0) return g_fg_on;
+  e = getenv("MADEIRA_FRAMEGEN");
+  if (e && *e && *e != '0') {
+    if (@available(iOS 26.0, macOS 26.0, *)) return 1;
+  }
+  return 0;
+}
+/* The app's switch. on: 1, 0, or -1 for "as the game started". Returns what is in force now (1 or 0). */
+int madeira_fgl_set(int on) {
+  int was = atomic_load_explicit(&g_fgl_want, memory_order_relaxed);
+  if (on > 0) {
+    on = 0;
+    if (@available(iOS 26.0, macOS 26.0, *)) on = 1;
+    if (!on) dprintf(STDERR_FILENO, "[framegen] live switch: MetalFX frame interpolation needs iOS 26 -- stays off\n");
+  } else if (on < 0) {
+    on = -1;
+  }
+  atomic_store_explicit(&g_fgl_want, on, memory_order_relaxed);
+  if (on == 1) atomic_store_explicit(&g_fgl_revive, 1, memory_order_relaxed);
+  if (on != was)
+    dprintf(STDERR_FILENO, "[framegen] live switch: %s\n", on == 1 ? "ON" : on == 0 ? "OFF" : "as the game started");
+  return madeira_fgl_get();
+}
+void madeira_fgl_set_measure(int on) {
+  if (atomic_exchange_explicit(&g_fgl_measure, on ? 1 : 0, memory_order_relaxed) != (on ? 1 : 0))
+    dprintf(STDERR_FILENO, "[framegen] measure only: %s\n", on ? "ON (the passes run, nothing extra is shown)" : "off");
+}
+/* percent: -1 = the key or the default, 0 = off, 1 = 95, otherwise 50 to 100. */
+void madeira_fgl_set_guard(int percent) {
+  int v = percent < 0 ? -1 : madeira_fgl_guard_clamp(percent);
+  if (atomic_exchange_explicit(&g_fgl_guard_set, v, memory_order_relaxed) != v)
+    dprintf(STDERR_FILENO, "[framegen] GPU guard: %d%s\n", v, v < 0 ? " (the key or the default)" : v ? "% busy pauses generation" : " (off)");
+}
+/* For the in-game menu: 0 off, 1 on and waiting (no generated frame in the last second), 2 generating, 3 paused
+ * (the GPU is full), 4 cannot run on this device or picture, 5 measuring only. gpu_busy is -1 without the guard. */
+int madeira_fgl_status(int *width, int *height, double *game_fps, double *generated_fps, double *gpu_busy) {
+  if (width) *width = g_fgl_pub.width;
+  if (height) *height = g_fgl_pub.height;
+  if (game_fps) *game_fps = g_fgl_pub.game_fps;
+  if (generated_fps) *generated_fps = g_fgl_pub.generated_fps;
+  if (gpu_busy) *gpu_busy = g_fgl_pub.gpu_busy;
+  if (!madeira_fgl_get()) return 0;
+  return g_fgl_pub.state ? g_fgl_pub.state : 1;
+}
+
+/* A frame this path lets through is on its way to the screen; on the screen it no longer counts. */
+static void madeira_fgl_track(id<MTLDrawable> d) {
+  int gen;
+  if (!d || !madeira_fgl_gate_on()) return;
+  gen = atomic_load_explicit(&g_fgl_track_gen, memory_order_relaxed);
+  atomic_fetch_add_explicit(&g_fgl_inflight, 1, memory_order_relaxed);
+  [d addPresentedHandler:^(id<MTLDrawable> shown) {
+    (void)shown;
+    if (atomic_load_explicit(&g_fgl_track_gen, memory_order_relaxed) == gen)
+      atomic_fetch_sub_explicit(&g_fgl_inflight, 1, memory_order_relaxed);
+  }];
+}
+
 static int g_fg_on = -1;
 static int madeira_fg_enabled(void) {
+  {   /* madeira-bcd: frame generation, live control: the app's switch, when it was used */
+    int live = atomic_load_explicit(&g_fgl_want, memory_order_relaxed);
+    if (live >= 0) return live;
+  }
   if (g_fg_on < 0) {
     const char *e = getenv("MADEIRA_FRAMEGEN");
     g_fg_on = (e && *e && *e != '0') ? 1 : 0;
+    if (g_fg_on) {   /* madeira-bcd: frame generation below iOS 26 (tools/patch-winemetal-framegen-ios26.py) */
+      if (@available(iOS 26.0, macOS 26.0, *)) {
+      } else {
+        g_fg_on = 0;
+        dprintf(STDERR_FILENO, "[framegen] MADEIRA_FRAMEGEN is set, but MetalFX frame interpolation needs iOS 26 -- off; "
+                               "the layer and the presents stay as without it\n");
+      }
+    }
     if (g_fg_on)
       dprintf(STDERR_FILENO, "[framegen] ON (MADEIRA_FRAMEGEN): MetalFX frame interpolation between game frames\n");
   }
@@ -3681,6 +4691,70 @@ static const char *g_fg_msl =
   "    }\n"
   "  flow.write(float4(float2(bd), 0, 0), gid);\n"
   "}\n"
+  "kernel void fg_flow_tgsm(texture2d<half, access::read> cur [[texture(0)]],\n"
+  "                         texture2d<half, access::read> prev [[texture(1)]],\n"
+  "                         texture2d<half, access::write> flow [[texture(2)]],\n"
+  "                         constant int &radius [[buffer(0)]],\n"
+  "                         uint2 gid [[thread_position_in_grid]],\n"
+  "                         uint2 tid [[thread_position_in_threadgroup]],\n"
+  "                         uint2 tgid [[threadgroup_position_in_grid]]) {\n"
+  "  threadgroup half ptile[44 * 44];\n"
+  "  threadgroup half ctile[12 * 12];\n"
+  "  int W = int(cur.get_width()), H = int(cur.get_height());\n"
+  "  int out_w = int(flow.get_width()), out_h = int(flow.get_height());\n"
+  "  if (W <= 0 || H <= 0 || out_w <= 0 || out_h <= 0) return;\n"
+  "  int r = clamp(radius, 1, 16);\n"
+  "  int2 hi = int2(W - 1, H - 1);\n"
+  "  int pad = 2 + r;\n"
+  "  int tileW = 8 + 2 * pad;\n"
+  "  int2 origin = int2(tgid) * 8 - pad;\n"
+  "  int lin = int(tid.y * 8 + tid.x);\n"
+  "  int total = tileW * tileW;\n"
+  "  for (int idx = lin; idx < total; idx += 64) {\n"
+  "    int ty = idx / tileW;\n"
+  "    int tx = idx - ty * tileW;\n"
+  "    int2 sc = clamp(origin + int2(tx, ty), int2(0), hi);\n"
+  "    ptile[idx] = prev.read(uint2(sc)).r;\n"
+  "  }\n"
+  "  int2 corigin = int2(tgid) * 8 - 2;\n"
+  "  for (int idx = lin; idx < 144; idx += 64) {\n"
+  "    int ty = idx / 12;\n"
+  "    int tx = idx - ty * 12;\n"
+  "    int2 sc = clamp(corigin + int2(tx, ty), int2(0), hi);\n"
+  "    ctile[idx] = cur.read(uint2(sc)).r;\n"
+  "  }\n"
+  "  threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+  "  if ((int)gid.x >= W || (int)gid.y >= H || (int)gid.x >= out_w || (int)gid.y >= out_h) return;\n"
+  "  half cpatch[25];\n"
+  "  int k = 0;\n"
+  "  for (int py = 0; py < 5; py++) {\n"
+  "    int cr = (int(tid.y) + py) * 12 + int(tid.x);\n"
+  "    for (int px = 0; px < 5; px++)\n"
+  "      cpatch[k++] = ctile[cr + px];\n"
+  "  }\n"
+  "  int bx = int(tid.x) + r;\n"
+  "  int by = int(tid.y) + r;\n"
+  "  float best = 1e9f;\n"
+  "  int2 bd = int2(0);\n"
+  "  for (int dy = -r; dy <= r; dy++) {\n"
+  "    int baseY = (by + dy) * tileW + bx;\n"
+  "    for (int dx = -r; dx <= r; dx++) {\n"
+  "      float sad = 0.002f * float(abs(dx) + abs(dy));\n"
+  "      int row = baseY + dx;\n"
+  "      for (int py = 0; py < 5; py++) {\n"
+  "        int o = row + py * tileW;\n"
+  "        int ck = py * 5;\n"
+  "        sad += fabs(float(cpatch[ck + 0]) - float(ptile[o + 0]));\n"
+  "        sad += fabs(float(cpatch[ck + 1]) - float(ptile[o + 1]));\n"
+  "        sad += fabs(float(cpatch[ck + 2]) - float(ptile[o + 2]));\n"
+  "        sad += fabs(float(cpatch[ck + 3]) - float(ptile[o + 3]));\n"
+  "        sad += fabs(float(cpatch[ck + 4]) - float(ptile[o + 4]));\n"
+  "      }\n"
+  "      if (sad < best) { best = sad; bd = int2(dx, dy); }\n"
+  "    }\n"
+  "  }\n"
+  "  flow.write(half4(half2(bd), 0.0h, 0.0h), gid);\n"
+  "}\n"
   "kernel void fg_motion(texture2d<float, access::sample> flow [[texture(0)]],\n"
   "                      texture2d<float, access::write> motion [[texture(1)]],\n"
   "                      constant float &scale [[buffer(0)]],\n"
@@ -3696,7 +4770,7 @@ static struct {
   MTLPixelFormat fmt;
   id interp;                                 /* id<MTLFXFrameInterpolator> */
   id<MTLTexture> hist[2], luma[2], flow, motion, depth, out;
-  id<MTLComputePipelineState> k_luma, k_flow, k_motion;
+  id<MTLComputePipelineState> k_luma, k_flow, k_flow_tgsm, k_motion;
   int cur, have_prev, dead;
   uint64_t last_abs;
   double dt;
@@ -3723,6 +4797,148 @@ static id<MTLTexture> madeira_fg_tex(id<MTLDevice> dev, MTLPixelFormat f, NSUInt
   return [dev newTextureWithDescriptor:d];
 }
 
+/* madeira-bcd: present-fx (tools/patch-winemetal-present-fx.py). With MADEIRA_PRESENT_FX=1 winemetal enlarges the
+ * picture itself and frame generation works on the game's resolution; see the script for the whole arrangement.
+ * The "to the screen" rule follows Porthole's patch 0196, a command buffer of its own for every generated frame
+ * Porthole's patch 0189 (https://github.com/tylerkaska112/Porthole, GPL-3.0-or-later, copyright 2026 The Porthole
+ * authors), modified for BCD in November 2026. */
+struct madeira_pfx_layer;
+/* What the game's side holds in place of a drawable: a picture of the game's size. It answers the two questions the
+ * game's side asks a drawable (its texture; and, for frame generation, its layer). */
+@interface MadeiraPFXDrawable : NSObject {
+@public
+  id<MTLTexture> _texture;
+  CAMetalLayer *_layer;    /* not retained, like the layer handle the game's side presents with: a layer's last release belongs to the main thread */
+  struct madeira_pfx_layer *_entry;
+  int _slot, _token;       /* which picture of the layer's pool this is, and the mark it holds it with */
+  int _pending;            /* counted in g_pfx_pending */
+  int _mode;               /* how the game's side presented it: 0 = presentDrawable, 1 = presentDrawable:afterMinimumDuration: */
+  double _after;
+}
+- (id<MTLTexture>)texture;
+- (CAMetalLayer *)layer;
+@end
+static void madeira_pfx_slot_free(MadeiraPFXDrawable *px);
+@implementation MadeiraPFXDrawable
+- (id<MTLTexture>)texture { return _texture; }
+- (CAMetalLayer *)layer { return _layer; }
+- (void)dealloc {
+  if (_pending) atomic_fetch_sub_explicit(&g_pfx_pending, 1, memory_order_relaxed);
+  madeira_pfx_slot_free(self);
+  [_texture release];
+  [super dealloc];
+}
+@end
+static Class g_pfx_class;   /* set when the first stand-in is made: before that nothing can be one */
+static int madeira_pfx_proxy(id obj) {
+  return obj && g_pfx_class && object_getClass(obj) == g_pfx_class;
+}
+/* deferred: this thread is presenting a stand-in now (the present call must not note it again); committed: the frame
+ * generation path already committed the buffer it was given; pair_half: how long after now the real frame of a
+ * generated pair is due. */
+static __thread struct { int deferred, committed; double pair_half; } g_pfx_tls;
+static int madeira_pfx_emit(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTexture> dst, struct madeira_pfx_layer *e);
+static void madeira_pfx_finish_pair(id<MTLCommandBuffer> cb, MadeiraPFXDrawable *px);
+
+/* madeira-bcd: frame generation, live control: the set of the size before, kept as a spare. */
+static __typeof__(g_fg) g_fgl_spare;          /* only its textures, interpolator, w, h and fmt are used */
+static uint64_t g_fgl_spare_abs;
+
+static void madeira_fgl_spare_release(void) {
+  int i;
+  for (i = 0; i < 2; i++) {
+    [g_fgl_spare.hist[i] release]; g_fgl_spare.hist[i] = nil;
+    [g_fgl_spare.luma[i] release]; g_fgl_spare.luma[i] = nil;
+  }
+  [g_fgl_spare.flow release]; [g_fgl_spare.motion release]; [g_fgl_spare.depth release]; [g_fgl_spare.out release];
+  g_fgl_spare.flow = g_fgl_spare.motion = g_fgl_spare.depth = g_fgl_spare.out = nil;
+  [g_fgl_spare.interp release]; g_fgl_spare.interp = nil;
+  g_fgl_spare.w = g_fgl_spare.h = 0;
+}
+#define MADEIRA_FGL_MOVE(dst, src, field) do { (dst).field = (src).field; (src).field = nil; } while (0)
+/* The active set's objects go to `to` (which must be empty); the active set is empty afterwards. */
+static void madeira_fgl_set_move(__typeof__(g_fg) *to, __typeof__(g_fg) *from) {
+  int i;
+  for (i = 0; i < 2; i++) { MADEIRA_FGL_MOVE(*to, *from, hist[i]); MADEIRA_FGL_MOVE(*to, *from, luma[i]); }
+  MADEIRA_FGL_MOVE(*to, *from, flow); MADEIRA_FGL_MOVE(*to, *from, motion);
+  MADEIRA_FGL_MOVE(*to, *from, depth); MADEIRA_FGL_MOVE(*to, *from, out);
+  MADEIRA_FGL_MOVE(*to, *from, interp);
+  to->w = from->w; to->h = from->h; to->fmt = from->fmt;
+  from->w = from->h = 0;
+}
+/* The picture's size or format changed. 1 = the spare set is of the new size and is the active one now (the set of
+ * the size before is the spare); 0 = the active set became the spare and the caller builds a new one. */
+static int madeira_fgl_swap_spare(NSUInteger w, NSUInteger h, MTLPixelFormat fmt) {
+  static __typeof__(g_fg) tmp;
+  g_fg.have_prev = 0;
+  g_fgl.reset_history = 1;
+  g_fgl_spare_abs = mach_absolute_time();
+  if (g_fgl_spare.interp && g_fgl_spare.w == w && g_fgl_spare.h == h && g_fgl_spare.fmt == fmt) {
+    madeira_fgl_set_move(&tmp, &g_fgl_spare);
+    if (g_fg.interp) madeira_fgl_set_move(&g_fgl_spare, &g_fg); else madeira_fg_release();
+    madeira_fgl_set_move(&g_fg, &tmp);
+    g_fgl.swaps++;
+    if (g_fgl.swaps <= 4 || (g_fgl.swaps % 256) == 0)
+      dprintf(STDERR_FILENO, "[framegen] picture %lux%lu again: the interpolator kept for it is used (%llu such changes)\n",
+              (unsigned long)w, (unsigned long)h, g_fgl.swaps);
+    return 1;
+  }
+  madeira_fgl_spare_release();
+  if (g_fg.interp) madeira_fgl_set_move(&g_fgl_spare, &g_fg); else madeira_fg_release();
+  return 0;
+}
+static uint64_t madeira_fgl_ns(uint64_t abs) {
+  static mach_timebase_info_data_t tb;
+  if (!tb.denom) mach_timebase_info(&tb);
+  return abs * tb.numer / tb.denom;
+}
+/* 1 = interpolators are being built too often: none now. */
+static int madeira_fgl_build_storm(void) {
+  uint64_t now = madeira_fgl_ns(mach_absolute_time());
+  int was = g_fgl.storm_until_ns && now < g_fgl.storm_until_ns;
+  if (!madeira_fgl_storm_step(g_fgl.build_ring, &g_fgl.build_n, &g_fgl.storm_until_ns, now)) {
+    g_fgl.builds++;
+    return 0;
+  }
+  if (!was) {
+    g_fgl.storms++;
+    dprintf(STDERR_FILENO, "[framegen] the picture size keeps changing (more than eight interpolators in 10 s): no generated "
+                           "frames for 10 s, the game's frames present as usual (%llu such pauses)\n", g_fgl.storms);
+  }
+  return 1;
+}
+/* A spare nobody came back to within 10 s is released. */
+static void madeira_fgl_spare_expire(uint64_t now_abs) {
+  if (g_fgl_spare.interp && madeira_fgl_ns(now_abs - g_fgl_spare_abs) > 10000000000ull) {
+    dprintf(STDERR_FILENO, "[framegen] the interpolator kept for %lux%lu was not needed for 10 s: released\n",
+            (unsigned long)g_fgl_spare.w, (unsigned long)g_fgl_spare.h);
+    madeira_fgl_spare_release();
+  }
+}
+/* May this frame get a generated twin (MADEIRA_FRAMEGEN_GATE)? `need` as in madeira_fgl_gate_decide. */
+static int madeira_fgl_may_generate(CAMetalLayer *layer, int need, uint64_t now_abs) {
+  double hz;
+  int r, maxd;
+  if (!madeira_fgl_gate_on()) return 1;
+  /* what the screen is held at: the app's intent, or 60 where it holds nothing (iOS parks the panel there) */
+  hz = g_madeira_intent_hz > 0 ? (double)g_madeira_intent_hz : g_madeira_panel_hz > 0 ? 60.0 : 0.0;
+  maxd = layer ? (int)layer.maximumDrawableCount : 3;
+  r = madeira_fgl_gate_decide(atomic_load_explicit(&g_fgl_inflight, memory_order_relaxed), maxd, need, g_fg.dt, hz);
+  if (r == 1) { g_fgl.refuse_abs = 0; return 1; }
+  if (r == 0) { g_fgl.skip_rate++; g_fgl.refuse_abs = 0; return 0; }
+  g_fgl.skip_flight++;
+  /* A count that never comes down (a frame whose presented handler did not run) would shut generation out for good:
+   * after a second of nothing but refusals it starts again from zero. */
+  if (!g_fgl.refuse_abs) g_fgl.refuse_abs = now_abs;
+  else if (madeira_fgl_ns(now_abs - g_fgl.refuse_abs) > 1000000000ull) {
+    atomic_fetch_add_explicit(&g_fgl_track_gen, 1, memory_order_relaxed);
+    atomic_store_explicit(&g_fgl_inflight, 0, memory_order_relaxed);
+    g_fgl.refuse_abs = 0;
+    g_fgl.leak_resets++;
+  }
+  return 0;
+}
+
 /* Pipelines once, textures and the interpolator per drawable size/format. */
 static int madeira_fg_setup(id<MTLDevice> dev, id<MTLTexture> src) {
   if (g_fg.dead) return 0;
@@ -3735,11 +4951,18 @@ static int madeira_fg_setup(id<MTLDevice> dev, id<MTLTexture> src) {
       return 0;
     }
     id<MTLFunction> f1 = [lib newFunctionWithName:@"fg_luma"], f2 = [lib newFunctionWithName:@"fg_flow"],
-                    f3 = [lib newFunctionWithName:@"fg_motion"];
+                    f3 = [lib newFunctionWithName:@"fg_motion"], f4 = [lib newFunctionWithName:@"fg_flow_tgsm"];
     g_fg.k_luma = [dev newComputePipelineStateWithFunction:f1 error:&err];
     g_fg.k_flow = [dev newComputePipelineStateWithFunction:f2 error:&err];
     g_fg.k_motion = [dev newComputePipelineStateWithFunction:f3 error:&err];
-    [f1 release]; [f2 release]; [f3 release]; [lib release];
+    if (f4) {
+      NSError *tgsm_err = nil;
+      g_fg.k_flow_tgsm = [dev newComputePipelineStateWithFunction:f4 error:&tgsm_err];
+      if (!g_fg.k_flow_tgsm)
+        dprintf(STDERR_FILENO, "[framegen] fg_flow_tgsm pipeline creation failed (%s) -- falling back to fg_flow\n",
+                tgsm_err ? tgsm_err.description.UTF8String : "?");
+    }
+    [f1 release]; [f2 release]; [f3 release]; [f4 release]; [lib release];
     if (!g_fg.k_luma || !g_fg.k_flow || !g_fg.k_motion) {
       dprintf(STDERR_FILENO, "[framegen] pipeline creation failed -- off\n");
       g_fg.dead = 1;
@@ -3748,7 +4971,9 @@ static int madeira_fg_setup(id<MTLDevice> dev, id<MTLTexture> src) {
   }
   if (g_fg.interp && g_fg.w == src.width && g_fg.h == src.height && g_fg.fmt == src.pixelFormat) return 1;
 
-  madeira_fg_release();
+  /* madeira-bcd: frame generation, live control: the set of the size before is kept; too many builds pause */
+  if (madeira_fgl_swap_spare(src.width, src.height, src.pixelFormat)) return 1;
+  if (madeira_fgl_build_storm()) return 0;
   g_fg.w = src.width; g_fg.h = src.height; g_fg.fmt = src.pixelFormat;
   if (@available(iOS 26.0, macOS 26.0, *)) {
     if (![MTLFXFrameInterpolatorDescriptor supportsDevice:dev]) {
@@ -3801,13 +5026,33 @@ static int madeira_fg_setup(id<MTLDevice> dev, id<MTLTexture> src) {
   return 0;
 }
 
+static int madeira_fg_early_drawable_enabled(void) {
+  static int v = -1;
+  if (v < 0) {
+    const char *e = getenv("MADEIRA_FG_EARLY_DRAWABLE");
+    v = (e && (strcmp(e, "0") == 0 || strcasecmp(e, "false") == 0 || strcasecmp(e, "off") == 0)) ? 0 : 1;
+  }
+  return v;
+}
+
+static int madeira_fg_flow_tgsm_enabled(void) {
+  static _Atomic int v = -1;
+  int c = atomic_load_explicit(&v, memory_order_relaxed);
+  if (c < 0) {
+    const char *e = getenv("MADEIRA_FG_FLOW_TGSM");
+    c = (e && (strcmp(e, "0") == 0 || strcasecmp(e, "false") == 0 || strcasecmp(e, "off") == 0)) ? 0 : 1;
+    atomic_store_explicit(&v, c, memory_order_relaxed);
+  }
+  return c;
+}
+
 static void madeira_fg_dispatch(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> p, NSUInteger w, NSUInteger h) {
   [enc setComputePipelineState:p];
   [enc dispatchThreads:MTLSizeMake(w, h, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
 }
 
 /* Returns 1 when it presented (the generated frame, then the real one). */
-static int madeira_fg_present_inner(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable) {
+static int madeira_fg_present_inner0(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable) {   /* madeira-bcd: frame generation, live control: called by madeira_fg_present_inner below */
   static mach_timebase_info_data_t tb;
   id<MTLTexture> src = drawable.texture;
   id<MTLDevice> dev = src.device;
@@ -3818,7 +5063,8 @@ static int madeira_fg_present_inner(id<MTLCommandBuffer> cb, id<CAMetalDrawable>
   if (g_fg.last_abs) {
     double d = (double)(now - g_fg.last_abs) * tb.numer / tb.denom / 1e9;
     if (d < 1.0 / 120.0) d = 1.0 / 120.0;
-    if (d > 1.0 / 15.0) { d = 1.0 / 15.0; g_fg.have_prev = 0; }   /* a stall: no stale history */
+    { double stall = madeira_fgl_stall_s();   /* madeira-bcd: frame generation, live control: 66 ms as before, or MADEIRA_FRAMEGEN_STALL_MS */
+      if (d > stall) { d = stall; g_fg.have_prev = 0; } }   /* a stall: no stale history */
     g_fg.dt = g_fg.dt > 0 ? g_fg.dt * 0.8 + d * 0.2 : d;
   }
   g_fg.last_abs = now;
@@ -3826,6 +5072,41 @@ static int madeira_fg_present_inner(id<MTLCommandBuffer> cb, id<CAMetalDrawable>
 
   ni = g_fg.cur ^ 1;
   have_prev = g_fg.have_prev;
+  /* madeira-bcd: frame generation, live control: a frame whose extra drawable is not free, or that the screen cannot show twice, goes out as it is */
+  int fgl_gen = !have_prev || madeira_fgl_may_generate((CAMetalLayer *)drawable.layer,
+                                                      madeira_pfx_proxy((id)drawable) ? 2 : 3, now);   /* madeira-bcd: present-fx: the game's own drawable is taken later */
+  int fg_early_ok = 0;
+  id<CAMetalDrawable> extra = nil;
+  if (have_prev && fgl_gen && !madeira_fgl_measuring() && madeira_fg_early_drawable_enabled()) {
+    if (@available(iOS 26.0, macOS 26.0, *)) {
+      CAMetalLayer *layer = (CAMetalLayer *)drawable.layer;
+      CGSize ds = layer ? layer.drawableSize : CGSizeZero;
+      if (layer && (madeira_pfx_proxy((id)drawable) ||
+                    (g_fg.w > 0 && g_fg.h > 0 && ds.width > 0 && ds.height > 0 &&
+                     (CGFloat)g_fg.w == ds.width && (CGFloat)g_fg.h == ds.height))) {
+        @autoreleasepool {
+          extra = [layer nextDrawable];
+          if (extra) [extra retain];
+        }
+        fg_early_ok = 1;
+        if (!extra) {
+          fgl_gen = 0;
+          g_fg.no_drawable++;
+        } else if (!madeira_pfx_proxy((id)drawable) &&
+                   (extra.texture.width != g_fg.w || extra.texture.height != g_fg.h)) {
+          [extra release];
+          extra = nil;
+          fgl_gen = 0;
+          g_fg.have_prev = 0;
+          g_fgl.reset_history = 1;
+        }
+      } else {
+        fgl_gen = 0;
+        g_fg.have_prev = 0;
+        g_fgl.reset_history = 1;
+      }
+    }
+  }
   {
     id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
     [blit copyFromTexture:src toTexture:g_fg.hist[ni]];
@@ -3836,8 +5117,9 @@ static int madeira_fg_present_inner(id<MTLCommandBuffer> cb, id<CAMetalDrawable>
     [enc setTexture:g_fg.hist[ni] atIndex:0];
     [enc setTexture:g_fg.luma[ni] atIndex:1];
     madeira_fg_dispatch(enc, g_fg.k_luma, g_fg.luma[ni].width, g_fg.luma[ni].height);
-    if (have_prev) {
-      int radius = (int)madeira_fg_envf("MADEIRA_FRAMEGEN_RADIUS", 6.0f);
+    if (have_prev && fgl_gen) {
+      /* madeira-bcd: frame generation, live control: a slow game moves further between two frames (10 blocks under 20 FPS, with MADEIRA_PRESENT_FX) */
+      int radius = (int)madeira_fg_envf("MADEIRA_FRAMEGEN_RADIUS", (madeira_fgl_mode() && g_fg.dt > 0.05) ? 10.0f : 6.0f);
       float scale = 8.0f * madeira_fg_envf("MADEIRA_FRAMEGEN_MVSIGN", 1.0f);
       if (radius < 1) radius = 1;
       if (radius > 16) radius = 16;
@@ -3845,7 +5127,14 @@ static int madeira_fg_present_inner(id<MTLCommandBuffer> cb, id<CAMetalDrawable>
       [enc setTexture:g_fg.luma[g_fg.cur] atIndex:1];
       [enc setTexture:g_fg.flow atIndex:2];
       [enc setBytes:&radius length:sizeof radius atIndex:0];
-      madeira_fg_dispatch(enc, g_fg.k_flow, g_fg.flow.width, g_fg.flow.height);
+      if (g_fg.k_flow_tgsm && madeira_fg_flow_tgsm_enabled() && radius >= 1 && radius <= 16) {
+        NSUInteger fw = g_fg.flow.width, fh = g_fg.flow.height;
+        [enc setComputePipelineState:g_fg.k_flow_tgsm];
+        [enc dispatchThreadgroups:MTLSizeMake((fw + 7) / 8, (fh + 7) / 8, 1)
+            threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+      } else {
+        madeira_fg_dispatch(enc, g_fg.k_flow, g_fg.flow.width, g_fg.flow.height);
+      }
       [enc setTexture:g_fg.flow atIndex:0];
       [enc setTexture:g_fg.motion atIndex:1];
       [enc setBytes:&scale length:sizeof scale atIndex:0];
@@ -3864,8 +5153,13 @@ static int madeira_fg_present_inner(id<MTLCommandBuffer> cb, id<CAMetalDrawable>
     g_fg.have_prev = 1;
     return 0;
   }
+  if (!fgl_gen) {   /* madeira-bcd: frame generation, live control: the history moves on, nothing is generated */
+    if (extra) { [extra release]; extra = nil; }
+    g_fg.cur = ni;
+    g_fg.frames++;
+    return 0;
+  }
 
-  id<CAMetalDrawable> extra = nil;
   if (@available(iOS 26.0, macOS 26.0, *)) {
     id<MTLFXFrameInterpolator> fi = (id<MTLFXFrameInterpolator>)g_fg.interp;
     float mvs = madeira_fg_envf("MADEIRA_FRAMEGEN_MVSCALE", 1.0f);
@@ -3882,29 +5176,139 @@ static int madeira_fg_present_inner(id<MTLCommandBuffer> cb, id<CAMetalDrawable>
     fi.fieldOfView = 60.0f;
     fi.aspectRatio = (float)g_fg.w / (float)g_fg.h;
     fi.jitterOffsetX = 0; fi.jitterOffsetY = 0;
-    fi.shouldResetHistory = g_fg.generated == 0;
+    fi.shouldResetHistory = g_fg.generated == 0 || g_fgl.reset_history;   /* madeira-bcd: frame generation, live control: after another size's set */
+    g_fgl.reset_history = 0;
     [fi encodeToCommandBuffer:cb];
-    extra = [(CAMetalLayer *)drawable.layer nextDrawable];
+    if (!fg_early_ok) {
+      @autoreleasepool {
+        extra = madeira_fgl_measuring() ? nil : [(CAMetalLayer *)drawable.layer nextDrawable];   /* madeira-bcd: frame generation, live control: measure only */
+        if (extra) [extra retain];
+      }
+    }
   }
   g_fg.cur = ni;
   g_fg.frames++;
-  if (!extra || extra.texture.width != g_fg.w || extra.texture.height != g_fg.h) {
-    g_fg.no_drawable++;
+  if (!extra || (!madeira_pfx_proxy((id)drawable) &&   /* madeira-bcd: present-fx: a generated frame is enlarged into its drawable */
+                 (extra.texture.width != g_fg.w || extra.texture.height != g_fg.h))) {
+    if (extra) {
+      [extra release];
+      extra = nil;
+      g_fg.have_prev = 0;
+      g_fgl.reset_history = 1;
+    } else if (madeira_fgl_measuring()) {
+      g_fgl.measured++;   /* madeira-bcd: frame generation, live control */
+    } else {
+      g_fg.no_drawable++;
+    }
     return 0;   /* the caller presents the real frame as usual */
   }
-  {
+  if (madeira_pfx_proxy((id)drawable)) {   /* madeira-bcd: present-fx: enlarged like the game's own frames */
+    if (!madeira_pfx_emit(cb, g_fg.out, extra.texture, ((MadeiraPFXDrawable *)drawable)->_entry)) {
+      [extra release];
+      extra = nil;
+      g_fg.no_drawable++;
+      return 0;
+    }
+  } else {
     id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
     [blit copyFromTexture:g_fg.out toTexture:extra.texture];
     [blit endEncoding];
   }
-  [cb presentDrawable:extra];
-  [cb presentDrawable:drawable atTime:CACurrentMediaTime() + g_fg.dt * 0.5];
+  if (madeira_pfx_proxy((id)drawable)) {   /* madeira-bcd: present-fx: the real frame follows from a buffer of its own (madeira_pfx_finish_pair) */
+    madeira_fgl_track(extra);
+    [cb presentDrawable:extra];
+    [extra release];
+    extra = nil;
+    g_pfx_tls.pair_half = g_fg.dt * 0.5;
+  } else {
+    madeira_fgl_track(extra); madeira_fgl_track(drawable);   /* madeira-bcd: frame generation, live control: both are on their way to the screen */
+    [cb presentDrawable:extra];
+    [extra release];
+    extra = nil;
+    [cb presentDrawable:drawable atTime:CACurrentMediaTime() + g_fg.dt * 0.5];
+  }
   g_fg.generated++;
+  madeira_made_note(1);   /* madeira-bcd frames made: MetalFX's interpolated frame, shown */
   if (g_fg.generated == 1 || (g_fg.generated % 600) == 0)
     dprintf(STDERR_FILENO, "[framegen] %llu generated / %llu frames (no drawable %llu), game frame %.1f ms\n",
             g_fg.generated, g_fg.frames, g_fg.no_drawable, g_fg.dt * 1000.0);
   return 1;
 }
+/* madeira-bcd: frame generation, live control: the GPU guard, the count of frames in flight and the report around
+ * the present function above. Called with the frame generation lock held, like that function was. */
+static void madeira_fgl_report(uint64_t now) {
+  double secs;
+  unsigned long long gen;
+  int pct = madeira_fgl_guard_percent();
+  g_fgl.stat_frames++;
+  if (!g_fgl.stat_abs) { g_fgl.stat_abs = now; g_fgl.stat_gen0 = g_fg.generated; g_fgl.stat_frames = 0; return; }
+  secs = (double)madeira_fgl_ns(now - g_fgl.stat_abs) / 1e9;
+  if (secs < 1.0) return;
+  gen = g_fg.generated - g_fgl.stat_gen0;
+  g_fgl_pub.width = (int)g_fg.w; g_fgl_pub.height = (int)g_fg.h;
+  g_fgl_pub.game_fps = g_fgl.stat_frames / secs;
+  g_fgl_pub.generated_fps = gen / secs;
+  g_fgl_pub.gpu_busy = pct > 0 ? g_fgl.guard.busy : -1.0;
+  g_fgl_pub.state = g_fg.dead ? 4 : g_fgl.guard.paused ? 3 : madeira_fgl_measuring() ? 5 : gen ? 2 : 1;
+  if (madeira_fgl_verbose() && (++g_fgl.stat_lines % 2) == 0) {
+    dprintf(STDERR_FILENO, "[framegen] madeira-bcd %.1f s: game %.1f fps (frame %.1f ms), generated %.1f/s, skipped: screen too slow %llu, "
+            "drawables busy %llu, GPU full %llu, measured only %llu | GPU busy %d%% (guard %d%%%s) | %lux%lu | in flight %d%s\n",
+            secs, g_fgl.stat_frames / secs, g_fg.dt * 1000.0, gen / secs, g_fgl.skip_rate, g_fgl.skip_flight, g_fgl.skip_guard,
+            g_fgl.measured, pct > 0 ? (int)(g_fgl.guard.busy * 100.0 + 0.5) : -1, pct, g_fgl.guard.paused ? ", PAUSED" : "",
+            (unsigned long)g_fg.w, (unsigned long)g_fg.h, atomic_load_explicit(&g_fgl_inflight, memory_order_relaxed),
+            g_fgl.leak_resets ? " (the count was started again)" : "");
+    g_fgl.skip_rate = g_fgl.skip_flight = g_fgl.skip_guard = g_fgl.measured = g_fgl.leak_resets = 0;
+  }
+  g_fgl.stat_abs = now; g_fgl.stat_gen0 = g_fg.generated; g_fgl.stat_frames = 0;
+}
+
+static int madeira_fgl_guard_paused(uint64_t now) {
+  int pct = madeira_fgl_guard_percent(), was = g_fgl.guard.paused, paused;
+  if (pct > 0) atomic_fetch_or_explicit(&g_madeira_gpu_meter, 2, memory_order_relaxed);   /* the meter runs for the guard */
+  else if (!was && !g_fgl.guard.started) return 0;
+  else atomic_fetch_and_explicit(&g_madeira_gpu_meter, ~2, memory_order_relaxed);
+  paused = madeira_fgl_guard_step(&g_fgl.guard, pct, madeira_fgl_ns(now),
+                                  atomic_load_explicit(&g_fgl_busy_ns, memory_order_relaxed), g_fg.generated);
+  if (paused != was) {
+    if (paused)
+      dprintf(STDERR_FILENO, "[framegen] madeira-bcd GPU guard: the GPU was busy %d%% of the time for 3 s (limit %d%%) -- generation "
+                             "paused for at least %.0f s, the game's frames present as usual (pause %llu)\n",
+              (int)(g_fgl.guard.busy_at_pause * 100.0 + 0.5), pct, g_fgl.guard.hold_ns / 1e9, g_fgl.guard.pauses);
+    else
+      dprintf(STDERR_FILENO, "[framegen] madeira-bcd GPU guard: the GPU has room again (busy %d%%, generation took about %d points) -- "
+                             "generation resumes\n", (int)(g_fgl.guard.busy * 100.0 + 0.5), (int)(g_fgl.guard.cost * 100.0 + 0.5));
+    g_fg.have_prev = 0;
+  }
+  return paused;
+}
+
+static int madeira_fg_present_inner(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable) {
+  uint64_t now = mach_absolute_time();
+  int r = 0;
+  atomic_store_explicit(&g_fgl_ran, 1, memory_order_relaxed);
+  if (atomic_exchange_explicit(&g_fgl_revive, 0, memory_order_relaxed)) g_fg.dead = 0;
+  madeira_fgl_spare_expire(now);
+  if (madeira_fgl_guard_paused(now)) {
+    g_fgl.skip_guard++;
+  } else if (!madeira_pfx_proxy((id)drawable) &&   /* madeira-bcd: present-fx: a stand-in's picture can always be read */
+             atomic_load_explicit(&g_fgl_want, memory_order_relaxed) == 1 && ((CAMetalLayer *)drawable.layer).framebufferOnly) {
+    /* switched on from the menu on a layer whose drawables cannot be read: ask for readable ones (on the main
+     * thread, where layer properties are set) and let this frame through */
+    if (!(g_fgl.fbo_asked++ % 120)) {
+      CAMetalLayer *layer = (CAMetalLayer *)drawable.layer;
+      dispatch_async(dispatch_get_main_queue(), ^{ layer.framebufferOnly = NO; });
+    }
+  } else {
+    r = madeira_fg_present_inner0(cb, drawable);
+  }
+  if (madeira_pfx_proxy((id)drawable)) {   /* madeira-bcd: present-fx: the real frame of a generated pair; a frame let through is counted when it gets its drawable */
+    if (r) madeira_pfx_finish_pair(cb, (MadeiraPFXDrawable *)drawable);
+  } else
+  if (!r) madeira_fgl_track((id<MTLDrawable>)drawable);
+  madeira_fgl_report(now);
+  return r;
+}
+
 /* One layer at a time: the largest one presenting. Every Wine process presents
  * through this call, so a launcher's or a browser helper's windows alternated
  * with the game's on the one shared state, from several threads, and rebuilt
@@ -3964,6 +5368,1614 @@ static int madeira_fg_present(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawa
   return r;
 }
 
+/* madeira-bcd: frame generation, live control: switched off while the game runs, the interpolator, the history
+ * and the spare are given back once, by a presenting thread, without waiting for the lock. */
+static void madeira_fgl_idle(void) {
+  if (!atomic_load_explicit(&g_fgl_ran, memory_order_relaxed) || madeira_fg_enabled()) return;
+  if (pthread_mutex_trylock(&g_fg_mu)) return;
+  if (atomic_exchange_explicit(&g_fgl_ran, 0, memory_order_relaxed)) {
+    madeira_fg_release();
+    madeira_fgl_spare_release();
+    g_fg.last_abs = 0; g_fg.dt = 0;
+    memset(&g_fgl.guard, 0, sizeof g_fgl.guard);
+    g_fgl.stat_abs = 0;
+    g_fgl_pub.state = 0; g_fgl_pub.generated_fps = 0;
+    atomic_fetch_and_explicit(&g_madeira_gpu_meter, ~2, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_fgl_track_gen, 1, memory_order_relaxed);
+    atomic_store_explicit(&g_fgl_inflight, 0, memory_order_relaxed);
+    dprintf(STDERR_FILENO, "[framegen] off: the interpolator and its pictures are released\n");
+  }
+  pthread_mutex_unlock(&g_fg_mu);
+}
+
+/* madeira-bcd: vt-interp (tools/patch-winemetal-vt-interp.py): what present-fx's code below asks the VideoToolbox experiment */
+struct madeira_pfx_layer;
+static int madeira_vti_want(void);
+static int madeira_vti_poll(struct madeira_pfx_layer *e);
+static int madeira_vti_take(id<MTLCommandBuffer> cb, MadeiraPFXDrawable *px);
+/* madeira-bcd: present-fx: the layers, their pictures, the scaler and the presents. */
+/* pfx-pure-begin: plain C (tests/host/check-present-fx.py compiles these on the host) */
+/* The size a picture of w x h is enlarged to. mode 1: by milli / 1000 (1.1 to 2; even sizes, as bcd.cfg's
+ * metalfx-upscale makes them). mode 2, "to the screen": by the smaller of screen / picture in both directions, at
+ * most 2, and not at all under 1.1 (a game that already draws about as large as the screen is left alone). The
+ * screen's long side goes with the picture's long side. Nothing over 8192. Anything else: w x h itself. */
+static void madeira_pfx_target(int mode, int milli, unsigned screen_long, unsigned screen_short, unsigned w, unsigned h,
+                               unsigned *ow, unsigned *oh) {
+  double f;
+  unsigned uw, uh;
+  *ow = w; *oh = h;
+  if (!w || !h) return;
+  if (mode == 1) {
+    f = milli / 1000.0;
+  } else if (mode == 2 && screen_long && screen_short) {
+    double sw = w >= h ? screen_long : screen_short, sh = w >= h ? screen_short : screen_long;
+    double fx = sw / (double)w, fy = sh / (double)h;
+    f = fx < fy ? fx : fy;
+  } else {
+    return;
+  }
+  if (f > 2.0) f = 2.0;
+  if (!(f >= 1.1)) return;
+  uw = ((unsigned)(w * f + 0.5)) & ~1u;
+  uh = ((unsigned)(h * f + 0.5)) & ~1u;
+  if (uw > 8192 || uh > 8192 || uw <= w || uh <= h) return;
+  *ow = uw; *oh = uh;
+}
+/* MADEIRA_PFX_UPSCALE: "" or "off" = none, "fit" = to the screen, a number from 1.1 to 2 = that factor.
+ * Returns the mode (0, 1, 2); *milli is the factor times 1000 for mode 1. */
+static int madeira_pfx_parse(const char *text, int *milli) {
+  double f;
+  *milli = 0;
+  if (!text || !*text) return 0;
+  if (!strcmp(text, "fit")) return 2;
+  f = atof(text);
+  if (!(f >= 1.1)) return 0;
+  if (f > 2.0) f = 2.0;
+  *milli = (int)(f * 1000.0 + 0.5);
+  return 1;
+}
+/* pfx-pure-end */
+
+static _Atomic int g_pfx_up_mode = -1;        /* 0 none, 1 a factor, 2 to the screen; -1 until MADEIRA_PFX_UPSCALE is read */
+static _Atomic int g_pfx_up_milli, g_pfx_screen_long, g_pfx_screen_short;
+static _Atomic int g_pfx_broken;              /* gave up for this session: every layer presents as without present-fx */
+static _Atomic int g_pfx_force;               /* something else needs the game-size picture (another frame generator) */
+static _Atomic int g_pfx_strikes, g_pfx_token_next;
+static _Atomic unsigned long long g_pfx_frames, g_pfx_scaled, g_pfx_copied, g_pfx_bilinear, g_pfx_dropped;
+static pthread_mutex_t g_pfx_mu = PTHREAD_MUTEX_INITIALIZER;   /* the pictures, scalers and pipelines below; never waited on for long */
+static char g_pfx_key;
+
+#define MADEIRA_PFX_LAYERS 8
+#define MADEIRA_PFX_PICTURES 3
+struct madeira_pfx_layer {
+  _Atomic(void *) key;                        /* the CAMetalLayer; compared, never dereferenced */
+  id weak;                                    /* the same layer, through objc_storeWeak */
+  _Atomic int pq;   /* bypass the SDR post-FX LUT for PQ drawables */
+  _Atomic unsigned vw, vh;                    /* the drawable size the game's side asked for */
+  _Atomic unsigned rw, rh;                    /* the size the real layer was last given */
+  _Atomic int kind;                           /* how the last frame got into its drawable: 0 copy, 1 MetalFX, 2 bilinear */
+  _Atomic int v_busy[MADEIRA_PFX_PICTURES];   /* 0 = free, else the mark of the stand-in that holds it */
+  /* under g_pfx_mu: */
+  id<MTLTexture> v[MADEIRA_PFX_PICTURES];
+  unsigned v_w, v_h;
+  MTLPixelFormat v_fmt;
+  id scaler;                                  /* id<MTLFXSpatialScaler> */
+  id<MTLTexture> up;
+  unsigned s_iw, s_ih, s_ow, s_oh, s_failed;
+  MTLPixelFormat s_ifmt, s_ofmt;
+};
+static struct madeira_pfx_layer g_pfx_layers[MADEIRA_PFX_LAYERS];
+
+/* madeira-bcd: postfx (tools/patch-winemetal-postfx.py): weak hooks into app's Metal Post-FX engine (inert when off) */
+static _Atomic int g_postfx_env = -1;
+static int madeira_postfx_env_on(void) {
+  int v = atomic_load_explicit(&g_postfx_env, memory_order_relaxed);
+  if (v < 0) {
+    const char *e = getenv("MADEIRA_POSTFX");
+    int next = (e && e[0] == '1' && !e[1]) ? 1 : 0;
+    atomic_compare_exchange_strong(&g_postfx_env, &v, next);
+    v = next;
+  }
+  return v;
+}
+static int madeira_postfx_active(void) {
+  extern int bcd_postfx_is_active(void) __attribute__((weak_import));
+  return bcd_postfx_is_active && bcd_postfx_is_active();
+}
+static int madeira_postfx_apply(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTexture> dst) {
+  extern int bcd_postfx_encode(void *cb_ptr, void *src_ptr, void *dst_ptr, int flip_y) __attribute__((weak_import));
+  if (!bcd_postfx_encode || !madeira_postfx_active()) return 0;
+  return bcd_postfx_encode((__bridge void *)cb, (__bridge void *)src, (__bridge void *)dst, 0);
+}
+static int madeira_pfx_on(void) {
+  return (madeira_fgl_mode() || madeira_postfx_env_on()) && !wmtr_enabled() && !atomic_load_explicit(&g_pfx_broken, memory_order_relaxed);
+}
+static void madeira_pfx_up_init(void) {
+  int expect = -1, milli = 0, mode;
+  if (atomic_load_explicit(&g_pfx_up_mode, memory_order_relaxed) >= 0) return;
+  mode = madeira_pfx_parse(getenv("MADEIRA_PFX_UPSCALE"), &milli);
+  if (mode == 1) atomic_store_explicit(&g_pfx_up_milli, milli, memory_order_relaxed);
+  if (atomic_compare_exchange_strong(&g_pfx_up_mode, &expect, mode))   /* a choice the menu made first stays */
+    dprintf(STDERR_FILENO, "[present-fx] madeira-bcd on (MADEIRA_PRESENT_FX): upscaling %s%s (MADEIRA_PFX_UPSCALE), screen %dx%d\n",
+            mode == 2 ? "to the screen" : mode == 1 ? "by a factor of " : "off", mode == 1 ? getenv("MADEIRA_PFX_UPSCALE") : "",
+            atomic_load_explicit(&g_pfx_screen_long, memory_order_relaxed), atomic_load_explicit(&g_pfx_screen_short, memory_order_relaxed));
+}
+
+/* The app, when a session has ended (BCDPresentFXLive.sessionEnded; no present runs then): the next session reads its own
+ * MADEIRA_PFX_UPSCALE and tries present-fx again if this one gave up. One session per app run, the default: nothing reads them later. */
+void madeira_pfx_session_reset(void) {
+  atomic_store_explicit(&g_pfx_up_mode, -1, memory_order_relaxed);
+  atomic_store_explicit(&g_pfx_broken, 0, memory_order_relaxed);
+  atomic_store_explicit(&g_postfx_env, -1, memory_order_relaxed);   /* madeira-bcd: postfx */
+}
+
+/* The app: the screen's size in pixels (either order). Stored only; read by the "to the screen" rule. */
+void madeira_pfx_set_screen(int a, int b) {
+  atomic_store_explicit(&g_pfx_screen_long, a > b ? a : b, memory_order_relaxed);
+  atomic_store_explicit(&g_pfx_screen_short, a > b ? b : a, memory_order_relaxed);
+}
+/* The app's upscaling choice, at any time: mode 0 none, 1 a factor (milli = factor * 1000, 1100 to 2000), 2 to the
+ * screen. The next frame of each layer follows it. Stored only (it does nothing in a session without present-fx). */
+void madeira_pfx_set_upscale(int mode, int milli) {
+  if (mode == 1) {
+    if (milli < 1100) mode = 0;
+    else atomic_store_explicit(&g_pfx_up_milli, milli > 2000 ? 2000 : milli, memory_order_relaxed);
+  } else if (mode != 2) {
+    mode = 0;
+  }
+  if (atomic_exchange_explicit(&g_pfx_up_mode, mode, memory_order_relaxed) != mode || mode == 1)
+    dprintf(STDERR_FILENO, "[present-fx] madeira-bcd upscaling from the app: %s (factor %.3f)\n",
+            mode == 2 ? "to the screen" : mode == 1 ? "a factor" : "off", mode == 1 ? atomic_load_explicit(&g_pfx_up_milli, memory_order_relaxed) / 1000.0 : 1.0);
+}
+/* For the menu: the largest layer's sizes (what the game draws, what is shown) and how the last frame got there
+ * (0 a copy, 1 MetalFX, 2 bilinear). Returns the mode in force (0, 1, 2), or -1 before any layer was set up. */
+int madeira_pfx_status(int *game_w, int *game_h, int *shown_w, int *shown_h, int *kind) {
+  struct madeira_pfx_layer *best = NULL;
+  int i, mode = atomic_load_explicit(&g_pfx_up_mode, memory_order_relaxed);
+  for (i = 0; i < MADEIRA_PFX_LAYERS; i++) {
+    struct madeira_pfx_layer *e = &g_pfx_layers[i];
+    if (atomic_load_explicit(&e->key, memory_order_relaxed) &&
+        (!best || (uint64_t)e->vw * e->vh > (uint64_t)best->vw * best->vh))
+      best = e;
+  }
+  if (game_w) *game_w = best ? (int)best->vw : 0;
+  if (game_h) *game_h = best ? (int)best->vh : 0;
+  if (shown_w) *shown_w = best ? (int)best->rw : 0;
+  if (shown_h) *shown_h = best ? (int)best->rh : 0;
+  if (kind) *kind = best ? atomic_load_explicit(&best->kind, memory_order_relaxed) : 0;
+  return best ? (mode < 0 ? 0 : mode) : -1;
+}
+
+static struct madeira_pfx_layer *madeira_pfx_entry(CAMetalLayer *layer, int create) {
+  int i;
+  for (i = 0; i < MADEIRA_PFX_LAYERS; i++)
+    if (atomic_load_explicit(&g_pfx_layers[i].key, memory_order_acquire) == (void *)layer) return &g_pfx_layers[i];
+  if (!create) return NULL;
+  for (i = 0; i < MADEIRA_PFX_LAYERS; i++) {
+    void *expect = NULL;
+    if (atomic_compare_exchange_strong(&g_pfx_layers[i].key, &expect, (void *)layer) || expect == (void *)layer)
+      return &g_pfx_layers[i];
+  }
+  return NULL;   /* more layers than slots: this one presents as without present-fx */
+}
+static void madeira_pfx_want_size(struct madeira_pfx_layer *e, unsigned *ow, unsigned *oh) {
+  int mode = atomic_load_explicit(&g_pfx_up_mode, memory_order_relaxed);
+  madeira_pfx_target(mode < 0 ? 0 : mode, atomic_load_explicit(&g_pfx_up_milli, memory_order_relaxed),
+                     (unsigned)atomic_load_explicit(&g_pfx_screen_long, memory_order_relaxed),
+                     (unsigned)atomic_load_explicit(&g_pfx_screen_short, memory_order_relaxed),
+                     atomic_load_explicit(&e->vw, memory_order_relaxed), atomic_load_explicit(&e->vh, memory_order_relaxed), ow, oh);
+}
+/* MetalLayer_setProps, on the main thread: the size the real layer gets for the size the game's side asked for. */
+static CGSize madeira_pfx_layer_size(CAMetalLayer *layer, double w, double h) {
+  struct madeira_pfx_layer *e;
+  unsigned ow, oh;
+  if (!madeira_pfx_on() || !layer || !(w >= 1.0) || !(h >= 1.0) || w > 16384.0 || h > 16384.0) return CGSizeMake(w, h);
+  e = madeira_pfx_entry(layer, 1);
+  if (!e) return CGSizeMake(w, h);
+  madeira_pfx_up_init();
+  objc_storeWeak(&e->weak, layer);
+  atomic_store_explicit(&e->vw, (unsigned)w, memory_order_relaxed);
+  atomic_store_explicit(&e->vh, (unsigned)h, memory_order_relaxed);
+  madeira_pfx_want_size(e, &ow, &oh);
+  if (ow != atomic_load_explicit(&e->rw, memory_order_relaxed) || oh != atomic_load_explicit(&e->rh, memory_order_relaxed))
+    dprintf(STDERR_FILENO, "[present-fx] madeira-bcd layer %p: the game draws %ux%u, the screen gets %ux%u\n", (void *)layer,
+            (unsigned)w, (unsigned)h, ow, oh);
+  atomic_store_explicit(&e->rw, ow, memory_order_relaxed);
+  atomic_store_explicit(&e->rh, oh, memory_order_relaxed);
+  return CGSizeMake(ow, oh);
+}
+/* MetalLayer_getProps: the game's side reads back the size it asked for, not the enlarged one. */
+static void madeira_pfx_virtual_size(CAMetalLayer *layer, double *w, double *h) {
+  struct madeira_pfx_layer *e;
+  unsigned vw, vh;
+  if (!madeira_pfx_on()) return;
+  e = madeira_pfx_entry(layer, 0);
+  if (!e) return;
+  vw = atomic_load_explicit(&e->vw, memory_order_relaxed);
+  vh = atomic_load_explicit(&e->vh, memory_order_relaxed);
+  if (vw && vh) { *w = vw; *h = vh; }
+}
+
+static void madeira_pfx_slot_free(MadeiraPFXDrawable *px) {
+  int token = px->_token;
+  if (px->_entry && px->_slot >= 0 && token)
+    atomic_compare_exchange_strong(&px->_entry->v_busy[px->_slot], &token, 0);
+  px->_token = 0;
+}
+/* A short, bounded wait for the lock: a thread killed with its process can leave it held. */
+static int madeira_pfx_lock(void) {
+  int i;
+  for (i = 0; i < 40; i++) {
+    if (!pthread_mutex_trylock(&g_pfx_mu)) { atomic_store_explicit(&g_pfx_strikes, 0, memory_order_relaxed); return 1; }
+    usleep(500);
+  }
+  if (atomic_fetch_add_explicit(&g_pfx_strikes, 1, memory_order_relaxed) + 1 >= 20 &&
+      !atomic_exchange_explicit(&g_pfx_broken, 1, memory_order_relaxed)) {
+    dprintf(STDERR_FILENO, "[present-fx] madeira-bcd its lock was not free 20 frames in a row: present-fx is off for the rest of this "
+                           "session and every layer goes back to the size the game asked for\n");
+    for (i = 0; i < MADEIRA_PFX_LAYERS; i++) {
+      struct madeira_pfx_layer *e = &g_pfx_layers[i];
+      unsigned vw = atomic_load_explicit(&e->vw, memory_order_relaxed), vh = atomic_load_explicit(&e->vh, memory_order_relaxed);
+      @autoreleasepool {
+        CAMetalLayer *layer = atomic_load_explicit(&e->key, memory_order_relaxed) ? objc_loadWeak(&e->weak) : nil;
+        if (layer && vw && vh) dispatch_async(dispatch_get_main_queue(), ^{ layer.drawableSize = CGSizeMake(vw, vh); });
+      }
+    }
+  }
+  return 0;
+}
+static id<MTLTexture> madeira_pfx_texture(id<MTLDevice> dev, MTLPixelFormat fmt, NSUInteger w, NSUInteger h, MTLTextureUsage usage) {
+  MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt width:w height:h mipmapped:NO];
+  d.usage = usage;
+  d.storageMode = MTLStorageModePrivate;
+  return [dev newTextureWithDescriptor:d];
+}
+
+/* MetalLayer_nextDrawable. 1 = *out is a stand-in for the game's side; 0 = nothing to do for this layer now, take the
+ * layer's own drawable as without present-fx; -1 = no picture could be had while the layer is enlarged: no drawable
+ * this time (the game's side drops the frame, as it does in the uncapped mode's skips). */
+static int madeira_pfx_next(CAMetalLayer *layer, id *out) {
+  struct madeira_pfx_layer *e = madeira_pfx_entry(layer, 0);
+  unsigned vw, vh, ow, oh;
+  int slot = -1, token = 0, i, enlarged;
+  id<MTLTexture> tex = nil;
+  MTLPixelFormat fmt;
+  MadeiraPFXDrawable *px;
+  if (!e) return 0;
+#if TARGET_OS_IOS
+  atomic_store_explicit(&e->pq, deck_hdr_pixel_format(layer.pixelFormat) && layer.EDRMetadata != nil,
+                        memory_order_relaxed);
+#endif
+  vw = atomic_load_explicit(&e->vw, memory_order_relaxed);
+  vh = atomic_load_explicit(&e->vh, memory_order_relaxed);
+  if (!vw || !vh) return 0;
+  int vti_busy = madeira_vti_want() ? madeira_vti_poll(e) : 0;   /* madeira-bcd: vt-interp: 1 = its worker still presents frames of this session */
+  madeira_pfx_up_init();
+  madeira_pfx_want_size(e, &ow, &oh);
+  if (ow != atomic_load_explicit(&e->rw, memory_order_relaxed) || oh != atomic_load_explicit(&e->rh, memory_order_relaxed)) {
+    /* the choice changed while the game runs: the real layer follows, on the main thread */
+    atomic_store_explicit(&e->rw, ow, memory_order_relaxed);
+    atomic_store_explicit(&e->rh, oh, memory_order_relaxed);
+    dprintf(STDERR_FILENO, "[present-fx] madeira-bcd layer %p: the game draws %ux%u, the screen now gets %ux%u\n", (void *)layer, vw, vh, ow, oh);
+    dispatch_async(dispatch_get_main_queue(), ^{ layer.drawableSize = CGSizeMake(ow, oh); });
+  }
+  {
+    CGSize now = layer.drawableSize;
+    enlarged = (unsigned)now.width != vw || (unsigned)now.height != vh;   /* also for a frame or two after "off" */
+  }
+  if (!madeira_fgl_mode() && !madeira_postfx_active()) return 0;   /* madeira-bcd: postfx: keep native drawable when present-fx and post-fx are off */
+  if (!enlarged && ow == vw && oh == vh && !madeira_fg_enabled() && !atomic_load_explicit(&g_pfx_force, memory_order_relaxed) && !madeira_postfx_active())   /* madeira-bcd: postfx */
+    return 0;
+  /* madeira-bcd: vt-interp: the worker may hold the lock for a moment (it enlarges its frames too): wait for it, and never take a real
+   * drawable beside the worker's */
+  if (pthread_mutex_trylock(&g_pfx_mu) && !(vti_busy && madeira_pfx_lock())) return (enlarged || vti_busy) ? -1 : 0;
+  fmt = layer.pixelFormat;
+  if (e->v_w != vw || e->v_h != vh || e->v_fmt != fmt) {
+    for (i = 0; i < MADEIRA_PFX_PICTURES; i++) { [e->v[i] release]; e->v[i] = nil; }   /* a stand-in still out keeps its own reference */
+    e->v_w = vw; e->v_h = vh; e->v_fmt = fmt;
+  }
+  for (i = 0; i < MADEIRA_PFX_PICTURES && slot < 0; i++)
+    if (!atomic_load_explicit(&e->v_busy[i], memory_order_relaxed)) slot = i;
+  if (slot >= 0) {
+    if (!e->v[slot] && layer.device)
+      e->v[slot] = madeira_pfx_texture(layer.device, fmt, vw, vh, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+    tex = [e->v[slot] retain];
+    if (tex) {
+      token = atomic_fetch_add_explicit(&g_pfx_token_next, 1, memory_order_relaxed) + 1;
+      if (!token) token = atomic_fetch_add_explicit(&g_pfx_token_next, 1, memory_order_relaxed) + 1;
+      atomic_store_explicit(&e->v_busy[slot], token, memory_order_relaxed);
+    }
+  }
+  pthread_mutex_unlock(&g_pfx_mu);
+  if (!tex) return (enlarged || vti_busy) ? -1 : 0;   /* madeira-bcd: vt-interp */
+  px = [[[MadeiraPFXDrawable alloc] init] autorelease];
+  px->_texture = tex;
+  px->_layer = layer;
+  px->_entry = e;
+  px->_slot = slot;
+  px->_token = token;
+  if (!g_pfx_class) g_pfx_class = object_getClass(px);
+  *out = px;
+  return 1;
+}
+
+static const char *g_pfx_msl =
+  "#include <metal_stdlib>\n"
+  "using namespace metal;\n"
+  "struct PfxOut { float4 pos [[position]]; float2 uv; };\n"
+  "vertex PfxOut pfx_vs(uint vid [[vertex_id]]) {\n"
+  "  PfxOut o; float2 p = float2((vid << 1) & 2, vid & 2);\n"
+  "  o.pos = float4(p * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0); o.uv = p; return o;\n"
+  "}\n"
+  "fragment float4 pfx_fs(PfxOut in [[stage_in]], texture2d<float> t [[texture(0)]]) {\n"
+  "  constexpr sampler s(coord::normalized, filter::linear, address::clamp_to_edge);\n"
+  "  return t.sample(s, in.uv);\n"
+  "}\n";
+static struct { id<MTLRenderPipelineState> pso[2]; MTLPixelFormat fmt[2]; id<MTLLibrary> lib; int dead, next; } g_pfx_bil;
+/* The plain bilinear pass for a pair of sizes MetalFX cannot do (called with g_pfx_mu held). */
+static id<MTLRenderPipelineState> madeira_pfx_bilinear(id<MTLDevice> dev, MTLPixelFormat fmt) {
+  NSError *err = nil;
+  MTLRenderPipelineDescriptor *d;
+  id<MTLFunction> vs, fs;
+  id<MTLRenderPipelineState> pso;
+  int i;
+  for (i = 0; i < 2; i++)
+    if (g_pfx_bil.pso[i] && g_pfx_bil.fmt[i] == fmt) return g_pfx_bil.pso[i];
+  if (g_pfx_bil.dead) return nil;
+  if (!g_pfx_bil.lib) {
+    g_pfx_bil.lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:g_pfx_msl] options:nil error:&err];
+    if (!g_pfx_bil.lib) {
+      dprintf(STDERR_FILENO, "[present-fx] madeira-bcd the bilinear pass did not compile: %s\n", err ? err.description.UTF8String : "?");
+      g_pfx_bil.dead = 1;
+      return nil;
+    }
+  }
+  vs = [g_pfx_bil.lib newFunctionWithName:@"pfx_vs"];
+  fs = [g_pfx_bil.lib newFunctionWithName:@"pfx_fs"];
+  d = [[MTLRenderPipelineDescriptor alloc] init];
+  d.vertexFunction = vs;
+  d.fragmentFunction = fs;
+  d.colorAttachments[0].pixelFormat = fmt;
+  pso = [dev newRenderPipelineStateWithDescriptor:d error:&err];
+  [d release]; [vs release]; [fs release];
+  if (!pso) {
+    dprintf(STDERR_FILENO, "[present-fx] madeira-bcd no bilinear pipeline for format %lu: %s\n", (unsigned long)fmt,
+            err ? err.description.UTF8String : "?");
+    return nil;
+  }
+  i = g_pfx_bil.next++ & 1;
+  [g_pfx_bil.pso[i] release];
+  g_pfx_bil.pso[i] = pso;
+  g_pfx_bil.fmt[i] = fmt;
+  return pso;
+}
+/* MetalFX's spatial scaler for this layer's pair of sizes, or nil (called with g_pfx_mu held). */
+static id madeira_pfx_scaler(struct madeira_pfx_layer *e, id<MTLDevice> dev, id<MTLTexture> src, id<MTLTexture> dst) {
+  unsigned iw = (unsigned)src.width, ih = (unsigned)src.height, ow = (unsigned)dst.width, oh = (unsigned)dst.height;
+  MTLFXSpatialScalerDescriptor *desc;
+  id<MTLFXSpatialScaler> s;
+  if (e->s_iw == iw && e->s_ih == ih && e->s_ow == ow && e->s_oh == oh && e->s_ifmt == src.pixelFormat && e->s_ofmt == dst.pixelFormat)
+    return e->s_failed ? nil : e->scaler;
+  [e->scaler release]; e->scaler = nil;
+  [e->up release]; e->up = nil;
+  e->s_iw = iw; e->s_ih = ih; e->s_ow = ow; e->s_oh = oh; e->s_ifmt = src.pixelFormat; e->s_ofmt = dst.pixelFormat;
+  e->s_failed = 1;
+  if (![MTLFXSpatialScalerDescriptor supportsDevice:dev]) {
+    dprintf(STDERR_FILENO, "[present-fx] madeira-bcd this GPU has no MetalFX spatial scaler: %ux%u -> %ux%u with a bilinear pass\n", iw, ih, ow, oh);
+    return nil;
+  }
+  desc = [[MTLFXSpatialScalerDescriptor alloc] init];
+  desc.colorTextureFormat = src.pixelFormat;
+  desc.outputTextureFormat = dst.pixelFormat;
+  desc.inputWidth = iw; desc.inputHeight = ih;
+  desc.outputWidth = ow; desc.outputHeight = oh;
+  s = [desc newSpatialScalerWithDevice:dev];
+  [desc release];
+  if (s) e->up = madeira_pfx_texture(dev, dst.pixelFormat, ow, oh, s.outputTextureUsage | MTLTextureUsageShaderRead);
+  if (!s || !e->up) {
+    dprintf(STDERR_FILENO, "[present-fx] madeira-bcd no MetalFX scaler for %ux%u (format %lu) -> %ux%u (format %lu): a bilinear pass instead\n",
+            iw, ih, (unsigned long)src.pixelFormat, ow, oh, (unsigned long)dst.pixelFormat);
+    [s release];
+    [e->up release]; e->up = nil;
+    return nil;
+  }
+  e->scaler = s;
+  e->s_failed = 0;
+  dprintf(STDERR_FILENO, "[present-fx] madeira-bcd MetalFX spatial scaler ready: %ux%u -> %ux%u (format %lu)\n", iw, ih, ow, oh,
+          (unsigned long)dst.pixelFormat);
+  return s;
+}
+/* src (the game's picture, or a generated one of the same size and format) into a drawable's texture: a copy when the
+ * sizes and formats match, MetalFX's spatial scaler when the drawable has the size the layer was asked to have and is
+ * larger, a bilinear pass otherwise. 1 = encoded, 0 = not (nothing may be presented then). */
+static int madeira_pfx_emit(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTexture> dst, struct madeira_pfx_layer *e) {
+  NSUInteger iw, ih, ow, oh;
+  int kind = 0;
+  if (!cb || !src || !dst) return 0;
+  int pq = e && atomic_load_explicit(&e->pq, memory_order_relaxed);
+  iw = src.width; ih = src.height; ow = dst.width; oh = dst.height;
+  if (iw == ow && ih == oh && src.pixelFormat == dst.pixelFormat) {
+    if (!pq && madeira_postfx_apply(cb, src, dst)) {   /* madeira-bcd: postfx */
+      atomic_fetch_add_explicit(&g_pfx_copied, 1, memory_order_relaxed);
+      if (e) atomic_store_explicit(&e->kind, 0, memory_order_relaxed);
+      return 1;
+    }
+    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+    [blit copyFromTexture:src toTexture:dst];
+    [blit endEncoding];
+    atomic_fetch_add_explicit(&g_pfx_copied, 1, memory_order_relaxed);
+    if (e) atomic_store_explicit(&e->kind, 0, memory_order_relaxed);
+    return 1;
+  }
+  if (!madeira_pfx_lock()) return 0;
+  {
+    id<MTLDevice> dev = src.device;
+    id<MTLFXSpatialScaler> scaler = nil;
+    id<MTLRenderPipelineState> pso = nil;
+    if (e && ow >= iw && oh >= ih && ow == atomic_load_explicit(&e->rw, memory_order_relaxed) &&
+        oh == atomic_load_explicit(&e->rh, memory_order_relaxed))
+      scaler = (id<MTLFXSpatialScaler>)madeira_pfx_scaler(e, dev, src, dst);
+    if (scaler) {
+      id<MTLBlitCommandEncoder> blit;
+      scaler.colorTexture = src;
+      scaler.outputTexture = e->up;
+      scaler.fence = nil;
+      [scaler encodeToCommandBuffer:cb];
+      if (pq || !madeira_postfx_apply(cb, e->up, dst)) {   /* madeira-bcd: postfx */
+        blit = [cb blitCommandEncoder];
+        [blit copyFromTexture:e->up toTexture:dst];
+        [blit endEncoding];
+      }
+      kind = 1;
+    } else if (!pq && madeira_postfx_active() && madeira_postfx_apply(cb, src, dst)) {   /* madeira-bcd: postfx */
+      kind = 2;
+    } else if ((pso = madeira_pfx_bilinear(dev, dst.pixelFormat))) {
+      MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+      id<MTLRenderCommandEncoder> enc;
+      rp.colorAttachments[0].texture = dst;
+      rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+      rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+      enc = [cb renderCommandEncoderWithDescriptor:rp];
+      [enc setRenderPipelineState:pso];
+      [enc setFragmentTexture:src atIndex:0];
+      [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+      [enc endEncoding];
+      kind = 2;
+    }
+  }
+  pthread_mutex_unlock(&g_pfx_mu);
+  if (!kind) return 0;
+  atomic_fetch_add_explicit(kind == 1 ? &g_pfx_scaled : &g_pfx_bilinear, 1, memory_order_relaxed);
+  if (e) atomic_store_explicit(&e->kind, kind, memory_order_relaxed);
+  return 1;
+}
+
+static void madeira_pfx_commit(id<MTLCommandBuffer> cb) {
+  struct unixcall_generic_obj_noret c;
+  memset(&c, 0, sizeof c);
+  c.handle = (obj_handle_t)cb;
+  _MTLCommandBuffer_commit(&c);   /* the same hooks as every other command buffer */
+}
+/* A real drawable for the stand-in's picture, just now, with the picture encoded into it on cb. nil = none (the
+ * frame is dropped). */
+static id<CAMetalDrawable> madeira_pfx_resolve(id<MTLCommandBuffer> cb, MadeiraPFXDrawable *px) {
+  struct timespec t0, t1;
+  id<CAMetalDrawable> d;
+  clock_gettime(CLOCK_MONOTONIC, &t0);
+  d = [px->_layer nextDrawable];
+  clock_gettime(CLOCK_MONOTONIC, &t1);
+  if (madeira_frame_hooks_on())
+    ios_frame_drawable_wait((unsigned long long)((t1.tv_sec - t0.tv_sec) * 1000000000ll + (t1.tv_nsec - t0.tv_nsec)));
+  if (!d || !madeira_pfx_emit(cb, px->_texture, d.texture, px->_entry)) {
+    unsigned long long n = atomic_fetch_add_explicit(&g_pfx_dropped, 1, memory_order_relaxed) + 1;
+    if (n <= 4 || (n % 256) == 0)
+      dprintf(STDERR_FILENO, "[present-fx] madeira-bcd a frame was dropped: %s (%llu so far)\n",
+              d ? "its picture could not be put into the drawable" : "the layer gave no drawable", n);
+    return nil;
+  }
+  /* frame generation counts the frames on their way to the screen of the layer it follows */
+  if (madeira_fg_enabled() && (void *)px->_layer == __atomic_load_n(&g_fg_layer, __ATOMIC_ACQUIRE))
+    madeira_fgl_track(d);
+  return d;
+}
+/* Frame generation made and presented its frame on cb (see madeira_fg_present_inner0): that buffer goes first, then
+ * the real frame from a buffer of its own, half a game frame later. */
+static void madeira_pfx_finish_pair(id<MTLCommandBuffer> cb, MadeiraPFXDrawable *px) {
+  id<MTLCommandBuffer> real;
+  id<CAMetalDrawable> d;
+  madeira_pfx_commit(cb);
+  g_pfx_tls.committed = 1;
+  real = [cb.commandQueue commandBuffer];
+  if (!real) return;
+  d = madeira_pfx_resolve(real, px);
+  if (d) [real presentDrawable:d atTime:CACurrentMediaTime() + g_pfx_tls.pair_half];
+  madeira_pfx_commit(real);
+}
+static NTSTATUS _MTLCommandBuffer_presentDrawable(void *obj);
+/* MTLCommandBuffer_presentDrawable with a stand-in: noted on the buffer, presented when the buffer is committed. */
+static void madeira_pfx_defer(id<MTLCommandBuffer> cb, MadeiraPFXDrawable *px, int mode, double after) {
+  px->_mode = mode;
+  px->_after = after;
+  if (!px->_pending) {
+    px->_pending = 1;
+    atomic_fetch_add_explicit(&g_pfx_pending, 1, memory_order_relaxed);
+  }
+  objc_setAssociatedObject(cb, &g_pfx_key, px, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+/* MTLCommandBuffer_commit: the game's buffer is on its way; now its picture is presented from a buffer of ours on
+ * the same queue, through the present call's own code (limits, hooks, frame generation). */
+static void madeira_pfx_after_commit(id<MTLCommandBuffer> cb) {
+  MadeiraPFXDrawable *px = objc_getAssociatedObject(cb, &g_pfx_key);
+  unsigned long long n;
+  if (!px) return;
+  [px retain];
+  objc_setAssociatedObject(cb, &g_pfx_key, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+  if (px->_pending) {
+    px->_pending = 0;
+    atomic_fetch_sub_explicit(&g_pfx_pending, 1, memory_order_relaxed);
+  }
+  if (madeira_vti_want() && madeira_vti_take(cb, px)) {   /* madeira-bcd: vt-interp: its worker presents this frame and gives the picture back */
+    [px release];
+    return;
+  }
+  @autoreleasepool {
+    id<MTLCommandBuffer> out = [cb.commandQueue commandBuffer];
+    if (out && px->_mode == 1) {
+      id<CAMetalDrawable> d = madeira_pfx_resolve(out, px);
+      if (d) {
+        madeira_log_present_cadence("presentDrawableAfterMinDuration", px->_after);
+        [out presentDrawable:d afterMinimumDuration:px->_after];
+      }
+      madeira_pfx_commit(out);
+    } else if (out) {
+      struct unixcall_generic_obj_obj_noret p;
+      memset(&p, 0, sizeof p);
+      p.handle = (obj_handle_t)out;
+      p.arg = (obj_handle_t)px;
+      g_pfx_tls.deferred = 1;
+      g_pfx_tls.committed = 0;
+      _MTLCommandBuffer_presentDrawable(&p);
+      g_pfx_tls.deferred = 0;
+      if (!g_pfx_tls.committed) madeira_pfx_commit(out);
+    }
+  }
+  madeira_pfx_slot_free(px);
+  [px release];
+  n = atomic_fetch_add_explicit(&g_pfx_frames, 1, memory_order_relaxed) + 1;
+  if (n == 1 || (n % 1800) == 0)
+    dprintf(STDERR_FILENO, "[present-fx] madeira-bcd %llu frames: %llu enlarged by MetalFX, %llu copied, %llu bilinear, %llu dropped "
+                           "(generated frames included)\n", n, atomic_load_explicit(&g_pfx_scaled, memory_order_relaxed),
+            atomic_load_explicit(&g_pfx_copied, memory_order_relaxed), atomic_load_explicit(&g_pfx_bilinear, memory_order_relaxed),
+            atomic_load_explicit(&g_pfx_dropped, memory_order_relaxed));
+}
+
+/* madeira-bcd: lsfg pacing (tools/patch-winemetal-lsfg-pacing.py). While Lossless Scaling frame generation adds frames, each of
+ * them comes through the present call below, so the frame-rate limit counts every frame shown: the app says how many are shown per
+ * game frame, and the limit used is the game's limit times that number. 1 (the default): nothing changes. */
+static _Atomic int g_lsfg_shown = 1;
+void madeira_lsfg_set_shown(int frames_per_game_frame) {
+  int n = frames_per_game_frame < 1 ? 1 : frames_per_game_frame > 4 ? 4 : frames_per_game_frame;
+  if (atomic_exchange_explicit(&g_lsfg_shown, n, memory_order_relaxed) != n)
+    dprintf(STDERR_FILENO, "[lsfg] madeira-bcd pacing: %d frame(s) shown per game frame; the frame-rate limit %s\n", n,
+            n > 1 ? "counts every one of them" : "is the game's own again");
+}
+/* lsfgp-pure-begin: plain C (tests/host/check-lsfg.py compiles it on the host) */
+/* The present call's mode for the game's mode (1 = 60, 3 = 30, 4 = 40, 0 = the screen's top rate, 2 = no limit) while `shown`
+ * frames are shown per game frame: the limit times `shown` as a mode of its own (60 = 1), or the screen's top rate when the product
+ * reaches it or is none of the limits the call has. panel_hz: the screen's top rate, 0 when not known. */
+static int madeira_lsfg_present_mode(int mode, int shown, int panel_hz) {
+  int limit, total;
+  if (shown <= 1) return mode;
+  limit = mode == 1 ? 60 : mode == 3 ? 30 : mode == 4 ? 40 : 0;
+  if (!limit) return mode;
+  total = limit * shown;
+  if (panel_hz > 0 && total >= panel_hz) return 0;
+  return total == 60 ? 1 : 0;
+}
+/* lsfgp-pure-end */
+
+/* madeira-bcd: vt-interp (tools/patch-winemetal-vt-interp.py). An experiment, inert unless MADEIRA_VT_INTERP is 1 or 3 (and
+ * MADEIRA_PRESENT_FX=1): Apple's VideoToolbox low-latency frame interpolation (iOS 26) makes one or three pictures between every
+ * two frames of the game, on a worker thread, from the picture present-fx holds. See the script for the whole arrangement. */
+#import <VideoToolbox/VideoToolbox.h>
+#import <CoreVideo/CoreVideo.h>
+#import <CoreMedia/CoreMedia.h>
+#include <TargetConditionals.h>
+#ifndef MADEIRA_VTI_AVAILABLE   /* tests/host/check-vt-interp.py defines it (stand-ins have no system version) */
+#define MADEIRA_VTI_AVAILABLE @available(iOS 26.0, macOS 26.0, *)
+#endif
+#if TARGET_OS_SIMULATOR
+#define MADEIRA_VTI_BUILT 0     /* VideoToolbox's frame processors are not in the simulator's SDK */
+#else
+#define MADEIRA_VTI_BUILT 1
+#endif
+
+/* vti-pure-begin: plain C (tests/host/check-vt-interp.py compiles these on the host) */
+/* MADEIRA_VT_INTERP: how many pictures between two frames. 1 or 3; anything else is off. */
+static int madeira_vti_parse(const char *text) {
+  int v = text ? atoi(text) : 0;
+  return v == 1 ? 1 : v == 3 ? 3 : 0;
+}
+/* How many pictures this game frame gets. want: 1 or 3 (what the session was made for). dt: the game's frame time in
+ * seconds. hz: the screen's top rate (0 = not known: 60). backlog: frames waiting behind this one on the worker. The
+ * screen has to be able to show them all (a little slack for a game just above half or a quarter of the rate), and a
+ * worker that is behind makes none, so it catches up. */
+static int madeira_vti_count(int want, double dt, int hz, int backlog) {
+  double shown;
+  if (want < 1 || backlog > 0 || !(dt > 0.0)) return 0;
+  if (hz <= 0) hz = 60;
+  shown = dt * (double)hz * 1.05;   /* how many screen refreshes one game frame lasts */
+  if (want >= 3 && shown >= 4.0) return 3;
+  return shown >= 2.0 ? 1 : 0;
+}
+/* When picture i of n (i = 1..n) and the game's own frame (i = n + 1) go to the screen, in seconds after the first. */
+static double madeira_vti_offset(int i, int n, double dt) {
+  if (n < 1 || i <= 1) return 0.0;
+  if (i > n + 1) i = n + 1;
+  return dt * (double)(i - 1) / (double)(n + 1);
+}
+#define MADEIRA_VTI_BGRA 0x42475241u   /* 'BGRA' */
+#define MADEIRA_VTI_420F 0x34323066u   /* '420f': 8-bit 4:2:0, two planes, full range */
+#define MADEIRA_VTI_420V 0x34323076u   /* '420v': the same, video range */
+/* The pixel format used, of those the processor takes: BGRA first, then 4:2:0 full range, then video range. 0 = none. */
+static unsigned madeira_vti_pick(const unsigned *fourcc, int count) {
+  static const unsigned order[3] = { MADEIRA_VTI_BGRA, MADEIRA_VTI_420F, MADEIRA_VTI_420V };
+  int o, i;
+  for (o = 0; o < 3; o++)
+    for (i = 0; i < count; i++)
+      if (fourcc[i] == order[o]) return order[o];
+  return 0;
+}
+/* The layer formats handled (Metal's numbers: BGRA8Unorm 80, BGRA8Unorm_sRGB 81, RGBA8Unorm 70, RGBA8Unorm_sRGB 71).
+ * *linear: reading such a texture gives linear values (the picture is stored sRGB-encoded). 0 = not handled. */
+static int madeira_vti_layer_format(unsigned long fmt, int *linear) {
+  *linear = fmt == 81 || fmt == 71;
+  return fmt == 80 || fmt == 81 || fmt == 70 || fmt == 71;
+}
+/* A pixel format's four letters for the log. */
+static const char *madeira_vti_fourcc(unsigned v, char out[8]) {
+  int i;
+  for (i = 0; i < 4; i++) {
+    unsigned c = (v >> (24 - 8 * i)) & 0xff;
+    out[i] = (c >= 32 && c < 127) ? (char)c : '?';
+  }
+  out[4] = 0;
+  return out;
+}
+/* Where the test picture's bar starts in frame k (the probe): it moves `step` pixels a frame and wraps before the edge. */
+static unsigned madeira_vti_bar_x(unsigned k, unsigned w, unsigned bar, unsigned step) {
+  unsigned span = w > bar + 2 * step ? w - bar - 2 * step : 1;
+  return step + (k * step) % span;
+}
+/* vti-pure-end */
+
+static const char *g_vti_msl =
+  "#include <metal_stdlib>\n"
+  "using namespace metal;\n"
+  "struct VtiOut { float4 pos [[position]]; float2 uv; };\n"
+  "struct VtiArgs { float lin; float video; };\n"
+  "vertex VtiOut vti_vs(uint vid [[vertex_id]]) {\n"
+  "  VtiOut o; float2 p = float2((vid << 1) & 2, vid & 2);\n"
+  "  o.pos = float4(p * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0); o.uv = p; return o;\n"
+  "}\n"
+  "constexpr sampler vti_s(coord::normalized, filter::linear, address::clamp_to_edge);\n"
+  "static float3 vti_encode(float3 c) { c = saturate(c); return mix(c * 12.92, 1.055 * pow(c, float3(1.0 / 2.4)) - 0.055, step(0.0031308, c)); }\n"
+  "static float3 vti_decode(float3 c) { c = saturate(c); return mix(c / 12.92, pow((c + 0.055) / 1.055, float3(2.4)), step(0.04045, c)); }\n"
+  "static float3 vti_stored(texture2d<float> t, float2 uv, float lin) {\n"   /* the picture as it is stored: sRGB-encoded */
+  "  float3 c = t.sample(vti_s, uv).rgb; return lin > 0.5 ? vti_encode(c) : saturate(c);\n"
+  "}\n"
+  "fragment float4 vti_copy(VtiOut in [[stage_in]], texture2d<float> t [[texture(0)]]) {\n"
+  "  return float4(t.sample(vti_s, in.uv).rgb, 1.0);\n"
+  "}\n"
+  "fragment float4 vti_y(VtiOut in [[stage_in]], texture2d<float> t [[texture(0)]], constant VtiArgs &a [[buffer(0)]]) {\n"
+  "  float y = dot(vti_stored(t, in.uv, a.lin), float3(0.2126, 0.7152, 0.0722));\n"
+  "  if (a.video > 0.5) y = (16.0 + 219.0 * y) / 255.0;\n"
+  "  return float4(y, 0.0, 0.0, 1.0);\n"
+  "}\n"
+  "fragment float4 vti_c(VtiOut in [[stage_in]], texture2d<float> t [[texture(0)]], constant VtiArgs &a [[buffer(0)]]) {\n"
+  "  float3 c = vti_stored(t, in.uv, a.lin);\n"
+  "  float y = dot(c, float3(0.2126, 0.7152, 0.0722));\n"
+  "  float2 cc = float2((c.b - y) / 1.8556, (c.r - y) / 1.5748);\n"
+  "  cc = (128.0 + (a.video > 0.5 ? 224.0 : 255.0) * cc) / 255.0;\n"
+  "  return float4(cc, 0.0, 1.0);\n"
+  "}\n"
+  "fragment float4 vti_rgb(VtiOut in [[stage_in]], texture2d<float> ty [[texture(0)]], texture2d<float> tc [[texture(1)]],\n"
+  "                        constant VtiArgs &a [[buffer(0)]]) {\n"
+  "  float y = ty.sample(vti_s, in.uv).r;\n"
+  "  float2 cc = tc.sample(vti_s, in.uv).rg * 255.0 - 128.0;\n"
+  "  if (a.video > 0.5) { y = (y * 255.0 - 16.0) / 219.0; cc = cc / 224.0; } else { cc = cc / 255.0; }\n"
+  "  float3 c = float3(y + 1.5748 * cc.y, y - 0.1873 * cc.x - 0.4681 * cc.y, y + 1.8556 * cc.x);\n"
+  "  return float4(a.lin > 0.5 ? vti_decode(c) : saturate(c), 1.0);\n"
+  "}\n";
+
+#define MADEIRA_VTI_RING 3
+/* One session: a processor made for one size, its pixel buffers and their Metal textures. Everything up to `refs` is
+ * set once by madeira_vti_open and only read afterwards. */
+struct madeira_vti_session {
+  unsigned w, h, fourcc;
+  unsigned long layer_fmt;
+  int linear, video, planar, frames;         /* frames: 1 or 3, what the configuration was made for */
+  int blit_in, blit_out;                     /* the pixel buffer's texture has the layer's own format: plain copies */
+  id proc, config;                           /* VTFrameProcessor, VTLowLatencyFrameInterpolationConfiguration */
+  CVPixelBufferRef src[MADEIRA_VTI_RING], dst[3];
+  id<MTLTexture> src_t[MADEIRA_VTI_RING][2], dst_t[3][2];
+  id<MTLTexture> out[3];                     /* the pictures made, in the layer's format and the game's size */
+  id<MTLRenderPipelineState> p_in, p_y, p_c, p_out;
+  _Atomic int refs;
+  _Atomic int reset;                         /* the worker: a copy failed, the next frame has no frame before it */
+  /* under g_vti_mu, the game's thread: which buffer the last frame went into */
+  int g_last, g_valid;
+  long long g_us;
+  /* the worker */
+  int errors;
+};
+static struct {
+  _Atomic int want;                 /* -1 until MADEIRA_VT_INTERP was read; then 0, 1 or 3 */
+  _Atomic int live;                 /* the menu's switch: -1 = as the game started (on), 0 off, 1 on */
+  _Atomic int state;                /* 0 nothing yet, 1 the model is loading, 2 ready, -1 not possible (why) */
+  _Atomic int outstanding;          /* frames handed to the worker and not presented yet */
+  _Atomic int attempts;
+  _Atomic(void *) layer;            /* the layer followed: compared, never dereferenced */
+  _Atomic unsigned long long layer_abs;
+  _Atomic unsigned w, h;            /* what the session is, or is being, made for */
+  _Atomic unsigned long fmt;
+  struct madeira_vti_session *s;    /* under g_vti_mu */
+  uint64_t last_abs;                /* the followed layer's present thread */
+  double dt;
+  double next_free;                 /* the worker: when the last frame it presented is due */
+  char why[220];
+  _Atomic unsigned long long frames, generated, skip_rate, skip_busy, errors, pairs, vt_us, wait_us;
+  /* the worker's one-second report, for the menu */
+  uint64_t stat_abs;
+  unsigned long long stat_frames, stat_generated;
+  volatile double game_fps, generated_fps, pair_ms;
+} g_vti = { .want = -1, .live = -1 };
+static pthread_mutex_t g_vti_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static int madeira_vti_want(void) {
+  int w = atomic_load_explicit(&g_vti.want, memory_order_relaxed);
+  if (w >= 0) return w;
+  w = madeira_vti_parse(getenv("MADEIRA_VT_INTERP"));
+  if (w) {
+    int ok = 0;
+    if (MADEIRA_VTI_AVAILABLE) ok = MADEIRA_VTI_BUILT;
+    if (!ok) {
+      dprintf(STDERR_FILENO, "[vt-interp] madeira-bcd MADEIRA_VT_INTERP=%d: VideoToolbox frame interpolation needs iOS 26 on a device -- off\n", w);
+      w = 0;
+    } else if (!madeira_fgl_mode()) {
+      dprintf(STDERR_FILENO, "[vt-interp] madeira-bcd MADEIRA_VT_INTERP=%d needs env.MADEIRA_PRESENT_FX = 1 (it works on the picture that path holds) -- off\n", w);
+      w = 0;
+    } else {
+      dprintf(STDERR_FILENO, "[vt-interp] madeira-bcd on: up to %d picture(s) between two frames of the game, made by VideoToolbox on a worker thread\n", w);
+    }
+  }
+  atomic_store_explicit(&g_vti.want, w, memory_order_relaxed);
+  return w;
+}
+static int madeira_vti_on(void) {
+  return madeira_vti_want() && atomic_load_explicit(&g_vti.live, memory_order_relaxed) != 0 &&
+         atomic_load_explicit(&g_lsfg_shown, memory_order_relaxed) <= 1 && g_madeira_vsync_mode != 2;
+}
+/* A short, bounded wait for the lock (a thread killed with its process can leave it held). */
+static int madeira_vti_lock(void) {
+  int i;
+  for (i = 0; i < 20; i++) {
+    if (!pthread_mutex_trylock(&g_vti_mu)) return 1;
+    usleep(250);
+  }
+  return 0;
+}
+static dispatch_queue_t madeira_vti_queue(void) {
+  static dispatch_queue_t q;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    q = dispatch_queue_create("madeira.vt-interp", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
+  });
+  return q;
+}
+static uint64_t madeira_vti_abs_ns(uint64_t abs) {
+  static mach_timebase_info_data_t tb;
+  if (!tb.denom) mach_timebase_info(&tb);
+  return abs * tb.numer / tb.denom;
+}
+
+static void madeira_vti_close(struct madeira_vti_session *s) {
+  int i, p;
+  if (!s) return;
+  @autoreleasepool {
+#if MADEIRA_VTI_BUILT
+    if (MADEIRA_VTI_AVAILABLE) [(VTFrameProcessor *)s->proc endSession];
+#endif
+    [s->proc release]; [s->config release];
+    for (i = 0; i < MADEIRA_VTI_RING; i++) {
+      for (p = 0; p < 2; p++) [s->src_t[i][p] release];
+      if (s->src[i]) CVPixelBufferRelease(s->src[i]);
+    }
+    for (i = 0; i < 3; i++) {
+      for (p = 0; p < 2; p++) [s->dst_t[i][p] release];
+      if (s->dst[i]) CVPixelBufferRelease(s->dst[i]);
+      [s->out[i] release];
+    }
+    [s->p_in release]; [s->p_y release]; [s->p_c release]; [s->p_out release];
+  }
+  dprintf(STDERR_FILENO, "[vt-interp] madeira-bcd session for %ux%u closed\n", s->w, s->h);
+  free(s);
+}
+static void madeira_vti_release(struct madeira_vti_session *s) {
+  if (s && atomic_fetch_sub_explicit(&s->refs, 1, memory_order_acq_rel) == 1)
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ madeira_vti_close(s); });
+}
+/* The session in force is given up (the menu's switch, another size, three errors, the end of the game). Frames already
+ * with the worker keep their own reference. */
+static void madeira_vti_drop(int state) {
+  struct madeira_vti_session *s = NULL;
+  if (madeira_vti_lock()) {
+    s = g_vti.s;
+    g_vti.s = NULL;
+    atomic_store_explicit(&g_vti.state, state, memory_order_relaxed);
+    pthread_mutex_unlock(&g_vti_mu);
+  }
+  madeira_vti_release(s);
+}
+
+/* A pixel buffer the processor takes and Metal can draw into. */
+static CVPixelBufferRef madeira_vti_buffer(NSDictionary *need, unsigned fourcc, unsigned w, unsigned h) {
+  NSDictionary *mine = @{ (id)kCVPixelBufferPixelFormatTypeKey: @(fourcc), (id)kCVPixelBufferWidthKey: @(w), (id)kCVPixelBufferHeightKey: @(h),
+                          (id)kCVPixelBufferIOSurfacePropertiesKey: @{}, (id)kCVPixelBufferMetalCompatibilityKey: @YES };
+  CFDictionaryRef resolved = NULL;
+  CVPixelBufferRef pb = NULL;
+  if (need && CVPixelBufferCreateResolvedAttributesDictionary(kCFAllocatorDefault, (CFArrayRef)@[need, mine], &resolved) != kCVReturnSuccess) {
+    if (resolved) CFRelease(resolved);
+    resolved = NULL;
+  }
+  if (CVPixelBufferCreate(kCFAllocatorDefault, w, h, fourcc, resolved ? resolved : (CFDictionaryRef)mine, &pb) != kCVReturnSuccess) pb = NULL;
+  if (resolved) CFRelease(resolved);
+  if (pb) {   /* what the numbers in it mean: sRGB-encoded, BT.709 */
+    CVBufferSetAttachment(pb, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
+    CVBufferSetAttachment(pb, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_sRGB, kCVAttachmentMode_ShouldPropagate);
+    if (fourcc != MADEIRA_VTI_BGRA)
+      CVBufferSetAttachment(pb, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
+  }
+  return pb;
+}
+static id<MTLTexture> madeira_vti_plane(id<MTLDevice> dev, CVPixelBufferRef pb, int plane, MTLPixelFormat fmt) {
+  IOSurfaceRef surf = CVPixelBufferGetIOSurface(pb);
+  size_t w = CVPixelBufferIsPlanar(pb) ? CVPixelBufferGetWidthOfPlane(pb, plane) : CVPixelBufferGetWidth(pb);
+  size_t h = CVPixelBufferIsPlanar(pb) ? CVPixelBufferGetHeightOfPlane(pb, plane) : CVPixelBufferGetHeight(pb);
+  MTLTextureDescriptor *d;
+  if (!surf || !w || !h) return nil;
+  d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt width:w height:h mipmapped:NO];
+  d.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+  d.storageMode = MTLStorageModeShared;
+  return [dev newTextureWithDescriptor:d iosurface:surf plane:(NSUInteger)plane];
+}
+/* The textures of a pixel buffer's planes: one (BGRA, in the layer's own encoding) or two (Y, CbCr). 1 = all there. */
+static int madeira_vti_planes(id<MTLDevice> dev, CVPixelBufferRef pb, int planar, int linear, id<MTLTexture> t[2]) {
+  if (!pb) return 0;
+  if (!planar) {
+    t[0] = madeira_vti_plane(dev, pb, 0, linear ? MTLPixelFormatBGRA8Unorm_sRGB : MTLPixelFormatBGRA8Unorm);
+    return t[0] != nil;
+  }
+  t[0] = madeira_vti_plane(dev, pb, 0, MTLPixelFormatR8Unorm);
+  t[1] = madeira_vti_plane(dev, pb, 1, MTLPixelFormatRG8Unorm);
+  return t[0] && t[1];
+}
+static id<MTLRenderPipelineState> madeira_vti_pipeline(id<MTLDevice> dev, id<MTLLibrary> lib, NSString *fragment, MTLPixelFormat fmt) {
+  MTLRenderPipelineDescriptor *d = [[MTLRenderPipelineDescriptor alloc] init];
+  id<MTLFunction> vs = [lib newFunctionWithName:@"vti_vs"], fs = [lib newFunctionWithName:fragment];
+  id<MTLRenderPipelineState> pso;
+  d.vertexFunction = vs;
+  d.fragmentFunction = fs;
+  d.colorAttachments[0].pixelFormat = fmt;
+  pso = (vs && fs) ? [dev newRenderPipelineStateWithDescriptor:d error:NULL] : nil;
+  [d release]; [vs release]; [fs release];
+  return pso;
+}
+/* One full-picture pass: t0 (and t1) through `pso` into dst. */
+static void madeira_vti_pass(id<MTLCommandBuffer> cb, id<MTLRenderPipelineState> pso, id<MTLTexture> t0, id<MTLTexture> t1,
+                             id<MTLTexture> dst, int linear, int video) {
+  struct { float lin, video; } args = { linear ? 1.0f : 0.0f, video ? 1.0f : 0.0f };
+  MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+  id<MTLRenderCommandEncoder> enc;
+  rp.colorAttachments[0].texture = dst;
+  rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+  rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+  enc = [cb renderCommandEncoderWithDescriptor:rp];
+  [enc setRenderPipelineState:pso];
+  [enc setFragmentTexture:t0 atIndex:0];
+  if (t1) [enc setFragmentTexture:t1 atIndex:1];
+  [enc setFragmentBytes:&args length:sizeof args atIndex:0];
+  [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+  [enc endEncoding];
+}
+static void madeira_vti_copy(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTexture> dst) {
+  id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+  [blit copyFromTexture:src toTexture:dst];
+  [blit endEncoding];
+}
+/* The game's picture into source buffer `i`. */
+static void madeira_vti_encode_in(id<MTLCommandBuffer> cb, struct madeira_vti_session *s, id<MTLTexture> picture, int i) {
+  if (s->planar) {
+    madeira_vti_pass(cb, s->p_y, picture, nil, s->src_t[i][0], s->linear, s->video);
+    madeira_vti_pass(cb, s->p_c, picture, nil, s->src_t[i][1], s->linear, s->video);
+  } else if (s->blit_in) {
+    madeira_vti_copy(cb, picture, s->src_t[i][0]);
+  } else {
+    madeira_vti_pass(cb, s->p_in, picture, nil, s->src_t[i][0], 0, 0);
+  }
+}
+/* Picture `i` the processor made, into s->out[i] (the layer's format). */
+static void madeira_vti_encode_out(id<MTLCommandBuffer> cb, struct madeira_vti_session *s, int i) {
+  if (s->planar) madeira_vti_pass(cb, s->p_out, s->dst_t[i][0], s->dst_t[i][1], s->out[i], s->linear, s->video);
+  else if (s->blit_out) madeira_vti_copy(cb, s->dst_t[i][0], s->out[i]);
+  else madeira_vti_pass(cb, s->p_out, s->dst_t[i][0], nil, s->out[i], 0, 0);
+}
+
+/* A session for pictures of w x h in the layer's format, or NULL and why. Slow (the model loads): never on a game's thread. */
+static struct madeira_vti_session *madeira_vti_open(id<MTLDevice> dev, unsigned w, unsigned h, unsigned long layer_fmt, int frames,
+                                                    char *why, size_t why_n) {
+  struct madeira_vti_session *s = NULL;
+  int linear = 0, ok = 0, i;
+  why[0] = 0;
+  if (!madeira_vti_layer_format(layer_fmt, &linear)) {
+    snprintf(why, why_n, "the game's picture has Metal format %lu; only 8-bit BGRA and RGBA pictures are handled", layer_fmt);
+    return NULL;
+  }
+#if MADEIRA_VTI_BUILT
+  if (MADEIRA_VTI_AVAILABLE) {
+    @autoreleasepool {
+      VTLowLatencyFrameInterpolationConfiguration *config = nil;
+      VTFrameProcessor *proc = nil;
+      NSError *err = nil;
+      NSArray<NSNumber *> *formats;
+      unsigned offered[16], fourcc;
+      int count = 0;
+      id<MTLLibrary> lib = nil;
+      struct timespec t0, t1;
+      char four[8];
+      MTLPixelFormat layer_format = (MTLPixelFormat)layer_fmt;
+      do {
+        if (![VTLowLatencyFrameInterpolationConfiguration isSupported]) {
+          snprintf(why, why_n, "VideoToolbox says this device does not support low-latency frame interpolation");
+          break;
+        }
+        config = [[VTLowLatencyFrameInterpolationConfiguration alloc] initWithFrameWidth:w frameHeight:h numberOfInterpolatedFrames:frames >= 3 ? 2 : 1];
+        if (!config) {
+          snprintf(why, why_n, "VideoToolbox takes no pictures of %ux%u for %d frame(s) between two (the size is refused)", w, h, frames);
+          break;
+        }
+        formats = config.frameSupportedPixelFormats;
+        for (NSNumber *f in formats)
+          if (count < 16) offered[count++] = f.unsignedIntValue;
+        fourcc = madeira_vti_pick(offered, count);
+        if (!fourcc) {
+          char list[120] = "";
+          for (i = 0; i < count; i++) snprintf(list + strlen(list), sizeof list - strlen(list), "%s'%s'", i ? ", " : "", madeira_vti_fourcc(offered[i], four));
+          snprintf(why, why_n, "VideoToolbox takes only the pixel formats %s here; BGRA, 420f and 420v are handled", count ? list : "(none)");
+          break;
+        }
+        proc = [[VTFrameProcessor alloc] init];
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        if (!proc || ![proc startSessionWithConfiguration:config error:&err]) {
+          snprintf(why, why_n, "the VideoToolbox session for %ux%u did not start: %s", w, h, err ? err.localizedDescription.UTF8String : "no reason given");
+          break;
+        }
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        s = calloc(1, sizeof *s);
+        if (!s) break;
+        s->w = w; s->h = h; s->fourcc = fourcc; s->layer_fmt = layer_fmt; s->linear = linear; s->frames = frames >= 3 ? 3 : 1;
+        s->planar = fourcc != MADEIRA_VTI_BGRA;
+        s->video = fourcc == MADEIRA_VTI_420V;
+        s->proc = [proc retain]; s->config = [config retain];
+        s->g_last = -1;
+        atomic_store_explicit(&s->refs, 1, memory_order_relaxed);
+        ok = 1;
+        for (i = 0; i < MADEIRA_VTI_RING && ok; i++) {
+          s->src[i] = madeira_vti_buffer(config.sourcePixelBufferAttributes, fourcc, w, h);
+          ok = madeira_vti_planes(dev, s->src[i], s->planar, linear, s->src_t[i]);
+        }
+        for (i = 0; i < s->frames && ok; i++) {
+          s->dst[i] = madeira_vti_buffer(config.destinationPixelBufferAttributes, fourcc, w, h);
+          ok = madeira_vti_planes(dev, s->dst[i], s->planar, linear, s->dst_t[i]);
+          if (ok) {
+            MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:layer_format width:w height:h mipmapped:NO];
+            d.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+            d.storageMode = MTLStorageModePrivate;
+            s->out[i] = [dev newTextureWithDescriptor:d];
+            ok = s->out[i] != nil;
+          }
+        }
+        if (!ok) { snprintf(why, why_n, "no pixel buffers of %ux%u '%s' that Metal can draw into", w, h, madeira_vti_fourcc(fourcc, four)); break; }
+        /* BGRA with a BGRA layer: the buffer's texture has the layer's own format and the picture is copied as it is */
+        s->blit_in = s->blit_out = !s->planar && s->src_t[0][0].pixelFormat == layer_format;
+        if (s->planar || !s->blit_in) {
+          lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:g_vti_msl] options:nil error:&err];
+          if (lib && s->planar) {
+            s->p_y = madeira_vti_pipeline(dev, lib, @"vti_y", MTLPixelFormatR8Unorm);
+            s->p_c = madeira_vti_pipeline(dev, lib, @"vti_c", MTLPixelFormatRG8Unorm);
+            s->p_out = madeira_vti_pipeline(dev, lib, @"vti_rgb", layer_format);
+            ok = s->p_y && s->p_c && s->p_out;
+          } else if (lib) {
+            s->p_in = madeira_vti_pipeline(dev, lib, @"vti_copy", s->src_t[0][0].pixelFormat);
+            s->p_out = madeira_vti_pipeline(dev, lib, @"vti_copy", layer_format);
+            ok = s->p_in && s->p_out;
+          } else ok = 0;
+          [lib release];
+          if (!ok) { snprintf(why, why_n, "the conversion passes did not compile: %s", err ? err.localizedDescription.UTF8String : "no pipeline"); break; }
+        }
+        dprintf(STDERR_FILENO, "[vt-interp] madeira-bcd session ready: %ux%u, up to %d picture(s) between two frames, pixel format '%s'%s, "
+                               "the model loaded in %.0f ms\n", w, h, s->frames, madeira_vti_fourcc(fourcc, four),
+                s->planar ? " (the picture is converted to it and back)" : s->blit_in ? "" : " (the picture is copied through a pass)",
+                (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6);
+      } while (0);
+      [proc release]; [config release];
+    }
+  } else
+#endif
+  snprintf(why, why_n, "VideoToolbox frame interpolation needs iOS 26 on a device");
+  (void)dev; (void)w; (void)h; (void)frames; (void)i;
+  if (s && !ok) { madeira_vti_close(s); s = NULL; }
+  if (!s && !why[0]) snprintf(why, why_n, "out of memory");
+  return s;
+}
+/* The game's thread: a session for this size is wanted and none is there or being made. */
+static void madeira_vti_kick(id<MTLDevice> dev, unsigned w, unsigned h, unsigned long fmt) {
+  int expect = atomic_load_explicit(&g_vti.state, memory_order_relaxed), frames = madeira_vti_want();
+  if (expect == 1) return;
+  if (expect != 0 && atomic_load_explicit(&g_vti.w, memory_order_relaxed) == w && atomic_load_explicit(&g_vti.h, memory_order_relaxed) == h &&
+      atomic_load_explicit(&g_vti.fmt, memory_order_relaxed) == fmt)
+    return;   /* ready, or not possible, for this very size */
+  if (atomic_load_explicit(&g_vti.attempts, memory_order_relaxed) >= 6) return;   /* a game that keeps changing its size */
+  if (!atomic_compare_exchange_strong(&g_vti.state, &expect, 1)) return;
+  atomic_fetch_add_explicit(&g_vti.attempts, 1, memory_order_relaxed);
+  atomic_store_explicit(&g_vti.w, w, memory_order_relaxed);
+  atomic_store_explicit(&g_vti.h, h, memory_order_relaxed);
+  atomic_store_explicit(&g_vti.fmt, fmt, memory_order_relaxed);
+  [dev retain];
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    char why[220];
+    struct madeira_vti_session *s = madeira_vti_open(dev, w, h, fmt, frames, why, sizeof why), *old = NULL;
+    [dev release];
+    if (!madeira_vti_lock()) { madeira_vti_release(s); atomic_store_explicit(&g_vti.state, -1, memory_order_relaxed); return; }
+    if (s && atomic_load_explicit(&g_vti.live, memory_order_relaxed) == 0) {   /* switched off while the model loaded */
+      atomic_store_explicit(&g_vti.state, 0, memory_order_relaxed);
+      pthread_mutex_unlock(&g_vti_mu);
+      madeira_vti_release(s);
+      return;
+    }
+    old = g_vti.s;
+    g_vti.s = s;
+    if (!s) {
+      snprintf(g_vti.why, sizeof g_vti.why, "%s", why);
+      dprintf(STDERR_FILENO, "[vt-interp] madeira-bcd no extra pictures: %s\n", why);
+    }
+    atomic_store_explicit(&g_vti.state, s ? 2 : -1, memory_order_relaxed);
+    pthread_mutex_unlock(&g_vti_mu);
+    madeira_vti_release(old);
+  });
+}
+
+/* The worker: the pictures between frame `prev` and frame `src` of the ring, into s->out. Returns how many (0: none). */
+static int madeira_vti_run(id<MTLCommandQueue> queue, struct madeira_vti_session *s, int prev, long long prev_us, int src, long long us, int n) {
+  int made = 0;
+#if MADEIRA_VTI_BUILT
+  if (MADEIRA_VTI_AVAILABLE) {
+    static const double phase1[1] = { 0.5 }, phase3[3] = { 0.25, 0.5, 0.75 };
+    const double *phase = n >= 3 ? phase3 : phase1;
+    NSMutableArray<NSNumber *> *phases = [NSMutableArray array];
+    NSMutableArray<VTFrameProcessorFrame *> *dests = [NSMutableArray array];
+    VTFrameProcessorFrame *sf, *pf;
+    VTLowLatencyFrameInterpolationParameters *params = nil;
+    NSError *err = nil;
+    struct timespec t0, t1;
+    int i, ok;
+    n = n >= 3 ? 3 : 1;
+    if (us <= prev_us + n) us = prev_us + n + 1;   /* times that go forwards, with room for the pictures between */
+    sf = [[[VTFrameProcessorFrame alloc] initWithBuffer:s->src[src] presentationTimeStamp:CMTimeMake(us, 1000000)] autorelease];
+    pf = [[[VTFrameProcessorFrame alloc] initWithBuffer:s->src[prev] presentationTimeStamp:CMTimeMake(prev_us, 1000000)] autorelease];
+    for (i = 0; i < n; i++) {
+      long long at = prev_us + (long long)((double)(us - prev_us) * phase[i]);
+      VTFrameProcessorFrame *df = [[[VTFrameProcessorFrame alloc] initWithBuffer:s->dst[i] presentationTimeStamp:CMTimeMake(at, 1000000)] autorelease];
+      if (df) { [dests addObject:df]; [phases addObject:@((float)phase[i])]; }
+    }
+    if (sf && pf && (int)dests.count == n)
+      params = [[[VTLowLatencyFrameInterpolationParameters alloc] initWithSourceFrame:sf previousFrame:pf interpolationPhase:phases
+                                                                   destinationFrames:dests] autorelease];
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    ok = params && [(VTFrameProcessor *)s->proc processWithParameters:params error:&err];
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    if (!ok) {
+      unsigned long long e = atomic_fetch_add_explicit(&g_vti.errors, 1, memory_order_relaxed) + 1;
+      s->errors++;
+      if (e <= 3 || (e % 256) == 0)
+        dprintf(STDERR_FILENO, "[vt-interp] madeira-bcd VideoToolbox made no picture (%s; %llu so far)\n",
+                err ? err.localizedDescription.UTF8String : params ? "no reason given" : "the frames were not accepted", e);
+      return 0;
+    }
+    s->errors = 0;
+    atomic_fetch_add_explicit(&g_vti.pairs, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_vti.vt_us, (unsigned long long)((t1.tv_sec - t0.tv_sec) * 1000000ll + (t1.tv_nsec - t0.tv_nsec) / 1000), memory_order_relaxed);
+    made = n;
+  }
+#endif
+  (void)queue; (void)prev; (void)prev_us; (void)src; (void)us;
+  return made;
+}
+/* The worker, once a second: the numbers the menu shows, and a line in the log every ten seconds. */
+static void madeira_vti_report(uint64_t now_abs, int generated) {
+  double secs;
+  g_vti.stat_frames++;
+  g_vti.stat_generated += (unsigned long long)generated;
+  if (!g_vti.stat_abs) { g_vti.stat_abs = now_abs; g_vti.stat_frames = 0; g_vti.stat_generated = 0; return; }
+  secs = (double)madeira_vti_abs_ns(now_abs - g_vti.stat_abs) / 1e9;
+  if (secs < 1.0) return;
+  {
+    static unsigned long long last_pairs, last_vt, last_wait;
+    static unsigned lines;
+    unsigned long long pairs = atomic_load_explicit(&g_vti.pairs, memory_order_relaxed), vt = atomic_load_explicit(&g_vti.vt_us, memory_order_relaxed),
+                       wait = atomic_load_explicit(&g_vti.wait_us, memory_order_relaxed), dp = pairs - last_pairs;
+    g_vti.game_fps = g_vti.stat_frames / secs;
+    g_vti.generated_fps = g_vti.stat_generated / secs;
+    g_vti.pair_ms = dp ? (double)(vt - last_vt) / 1000.0 / (double)dp : 0.0;
+    if ((lines++ % 10) == 0)
+      dprintf(STDERR_FILENO, "[vt-interp] madeira-bcd %.1f s: game %.1f fps, pictures %.1f/s, VideoToolbox %.1f ms a pair, %.1f ms waiting for "
+                             "the game's frame on the GPU | so far: %llu pictures, skipped: screen cannot show them %llu, worker busy %llu, errors %llu\n",
+              secs, g_vti.game_fps, g_vti.generated_fps, g_vti.pair_ms, dp ? (double)(wait - last_wait) / 1000.0 / (double)dp : 0.0,
+              atomic_load_explicit(&g_vti.generated, memory_order_relaxed), atomic_load_explicit(&g_vti.skip_rate, memory_order_relaxed),
+              atomic_load_explicit(&g_vti.skip_busy, memory_order_relaxed), atomic_load_explicit(&g_vti.errors, memory_order_relaxed));
+    last_pairs = pairs; last_vt = vt; last_wait = wait;
+  }
+  g_vti.stat_abs = now_abs; g_vti.stat_frames = 0; g_vti.stat_generated = 0;
+}
+/* The worker: one frame of the game. s (may be NULL), copy, prev..us: what the game's thread prepared for the pictures.
+ * min_dur: the present call's minimum duration for a frame that goes out alone. */
+static void madeira_vti_job(id<MTLCommandQueue> queue, MadeiraPFXDrawable *px, struct madeira_vti_session *s, id<MTLCommandBuffer> copy,
+                            int has_prev, int prev, long long prev_us, int src, long long us, double dt, double min_dur) {
+  @autoreleasepool {
+    struct madeira_pfx_layer *e = px->_entry;
+    id held = e ? objc_loadWeak(&e->weak) : nil;
+    CAMetalLayer *layer = (held && held == (id)px->_layer) ? [held retain] : nil;
+    int n = 0, made = 0, i;
+    if (layer) {
+      if (s && copy && has_prev) {
+        int backlog = atomic_load_explicit(&g_vti.outstanding, memory_order_relaxed) - 1;
+        n = madeira_vti_count(s->frames, dt, g_madeira_panel_hz, backlog);
+        if (!n) atomic_fetch_add_explicit(backlog > 0 ? &g_vti.skip_busy : &g_vti.skip_rate, 1, memory_order_relaxed);
+      }
+      if (n) {
+        struct timespec t0, t1;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        [copy waitUntilCompleted];
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        atomic_fetch_add_explicit(&g_vti.wait_us, (unsigned long long)((t1.tv_sec - t0.tv_sec) * 1000000ll + (t1.tv_nsec - t0.tv_nsec) / 1000), memory_order_relaxed);
+        if (copy.status == MTLCommandBufferStatusError) {
+          atomic_store_explicit(&s->reset, 1, memory_order_relaxed);
+        } else {
+          made = madeira_vti_run(queue, s, prev, prev_us, src, us, n);
+          if (!made && s->errors >= 3 && atomic_load_explicit(&g_vti.state, memory_order_relaxed) == 2) {
+            if (madeira_vti_lock()) {
+              snprintf(g_vti.why, sizeof g_vti.why, "VideoToolbox failed three times in a row");
+              pthread_mutex_unlock(&g_vti_mu);
+            }
+            dprintf(STDERR_FILENO, "[vt-interp] madeira-bcd three errors in a row: no more extra pictures in this session\n");
+            atomic_store_explicit(&g_vti.attempts, 1000, memory_order_relaxed);
+            madeira_vti_drop(-1);
+          }
+        }
+      }
+      {
+        double now = CACurrentMediaTime(), base = now < g_vti.next_free ? g_vti.next_free : now;
+        int shown = 0;
+        for (i = 0; i < made; i++) {   /* each picture from a command buffer of its own, committed before the next drawable is taken */
+          id<MTLCommandBuffer> g = [queue commandBuffer];
+          id<CAMetalDrawable> d;
+          if (!g) break;
+          madeira_vti_encode_out(g, s, i);
+          d = [layer nextDrawable];
+          if (d && madeira_pfx_emit(g, s->out[i], d.texture, e)) {
+            double at = base + madeira_vti_offset(i + 1, made, dt);
+            if (at <= now) [g presentDrawable:d]; else [g presentDrawable:d atTime:at];
+            shown++;
+          }
+          madeira_pfx_commit(g);
+        }
+        {
+          id<MTLCommandBuffer> real = [queue commandBuffer];
+          id<CAMetalDrawable> d = real ? madeira_pfx_resolve(real, px) : nil;
+          if (d) {
+            if (shown) [real presentDrawable:d atTime:base + madeira_vti_offset(made + 1, made, dt)];
+            else if (px->_mode == 1) [real presentDrawable:d afterMinimumDuration:px->_after];
+            else if (min_dur > 0.0) [real presentDrawable:d afterMinimumDuration:min_dur];
+            else [real presentDrawable:d];
+          }
+          if (real) madeira_pfx_commit(real);
+        }
+        g_vti.next_free = shown ? base + madeira_vti_offset(made + 1, made, dt) : 0.0;
+        atomic_fetch_add_explicit(&g_vti.frames, 1, memory_order_relaxed);
+        atomic_fetch_add_explicit(&g_vti.generated, (unsigned long long)shown, memory_order_relaxed);
+        madeira_made_note((unsigned)shown);   /* madeira-bcd frames made: VideoToolbox's pictures shown, for the HUD's "+N" */
+        madeira_vti_report(mach_absolute_time(), shown);
+      }
+      dispatch_async(dispatch_get_main_queue(), ^{ [layer release]; });   /* a layer's last release belongs to the main thread */
+    }
+    madeira_pfx_slot_free(px);
+    [px release];
+    [copy release];
+    [queue release];
+    madeira_vti_release(s);
+    atomic_fetch_sub_explicit(&g_vti.outstanding, 1, memory_order_release);
+  }
+}
+
+/* madeira_pfx_next, on the game's thread: stand-ins are needed while pictures are wanted or the worker still has frames,
+ * and while it has, a new frame waits a moment for a picture of the pool to come back. 1 = the worker has frames. */
+static int madeira_vti_poll(struct madeira_pfx_layer *e) {
+  int busy = atomic_load_explicit(&g_vti.outstanding, memory_order_acquire) > 0, i, tries;
+  atomic_store_explicit(&g_pfx_force, (busy || madeira_vti_on()) ? 1 : 0, memory_order_relaxed);
+  if (!busy) return 0;
+  for (tries = 0; tries < 400; tries++) {   /* at most 100 ms */
+    for (i = 0; i < MADEIRA_PFX_PICTURES; i++)
+      if (!atomic_load_explicit(&e->v_busy[i], memory_order_relaxed)) return 1;
+    if (atomic_load_explicit(&g_vti.outstanding, memory_order_acquire) <= 0) break;
+    usleep(250);
+  }
+  return 1;
+}
+/* madeira_pfx_after_commit, on the game's thread: 1 = this frame's present was handed to the worker (which then owns a
+ * reference to the stand-in and gives its picture back). 0 = present it as without the key. */
+static int madeira_vti_take(id<MTLCommandBuffer> cb, MadeiraPFXDrawable *px) {
+  id<MTLCommandQueue> queue = cb.commandQueue;
+  id<MTLTexture> picture = px->_texture;
+  struct madeira_vti_session *s = NULL;
+  id<MTLCommandBuffer> copy = nil;
+  void *followed = atomic_load_explicit(&g_vti.layer, memory_order_relaxed);
+  uint64_t now = mach_absolute_time();
+  unsigned w, h;
+  unsigned long fmt;
+  int busy, on, vmode, capped, gen = 0, has_prev = 0, prev = -1, src = -1, stall = 0;
+  long long prev_us = 0, us = (long long)(madeira_vti_abs_ns(now) / 1000);
+  double period, min_dur = 0.0, dt;
+  if (!queue || !picture) return 0;
+  w = (unsigned)picture.width; h = (unsigned)picture.height; fmt = (unsigned long)picture.pixelFormat;
+  busy = atomic_load_explicit(&g_vti.outstanding, memory_order_acquire) > 0;
+  if (followed != (void *)px->_layer) {
+    /* one layer is followed: the first with a picture of 640x360 or more, until it has not presented for two seconds */
+    uint64_t seen = atomic_load_explicit(&g_vti.layer_abs, memory_order_relaxed);
+    if (busy || w < 640 || h < 360 || (followed && madeira_vti_abs_ns(now - seen) < 2000000000ull)) return 0;
+    atomic_store_explicit(&g_vti.layer, (void *)px->_layer, memory_order_relaxed);
+    g_vti.last_abs = 0;
+    dprintf(STDERR_FILENO, "[vt-interp] madeira-bcd follows layer %p (%ux%u, Metal format %lu)\n", (void *)px->_layer, w, h, fmt);
+  }
+  atomic_store_explicit(&g_vti.layer_abs, now, memory_order_relaxed);
+  on = madeira_vti_on() && px->_mode == 0;
+  if (on) madeira_vti_kick(picture.device, w, h, fmt);
+  gen = on && atomic_load_explicit(&g_vti.state, memory_order_relaxed) == 2;
+  if (!busy && !gen) return 0;
+  /* the game's frame time, as the frame generation path measures it */
+  dt = g_vti.dt;
+  if (g_vti.last_abs) {
+    double d = (double)madeira_vti_abs_ns(now - g_vti.last_abs) / 1e9;
+    if (d < 1.0 / 240.0) d = 1.0 / 240.0;
+    if (d > 0.25) { d = 0.25; stall = 1; }   /* a stall: the frame before is no neighbour of this one */
+    dt = dt > 0 ? dt * 0.8 + d * 0.2 : d;
+  } else stall = 1;
+  g_vti.last_abs = now;
+  g_vti.dt = dt;
+  if (gen && madeira_vti_lock()) {
+    s = g_vti.s;
+    /* a third frame while two are with the worker would be written over the buffer one of them still reads */
+    if (s && s->w == w && s->h == h && s->layer_fmt == fmt && atomic_load_explicit(&g_vti.outstanding, memory_order_acquire) <= 1) {
+      atomic_fetch_add_explicit(&s->refs, 1, memory_order_relaxed);
+      src = (s->g_last + 1) % MADEIRA_VTI_RING;
+      has_prev = s->g_valid && !stall && !atomic_exchange_explicit(&s->reset, 0, memory_order_relaxed);
+      prev = s->g_last; prev_us = s->g_us;
+      s->g_last = src; s->g_valid = 1; s->g_us = us;
+    } else {
+      if (s) s->g_valid = 0;
+      s = NULL;
+    }
+    pthread_mutex_unlock(&g_vti_mu);
+  }
+  if (s) {   /* the picture into its buffer, right behind the game's own command buffer */
+    copy = [queue commandBuffer];
+    if (copy) {
+      [copy retain];
+      madeira_vti_encode_in(copy, s, picture, src);
+      madeira_pfx_commit(copy);
+    } else has_prev = 0;
+  }
+  /* the start of the present call, on the game's thread as always */
+  madeira_app_wait_active("present");
+  {
+    extern unsigned long long ios_fps_cap_dxmt_pace(void);
+    unsigned long long fps_cap_ns = ios_fps_cap_dxmt_pace();
+    if (fps_cap_ns) ios_frame_limiter(fps_cap_ns);
+  }
+  vmode = g_madeira_vsync_mode;
+  capped = vmode == 1 || vmode == 3 || vmode == 4;
+  period = vmode == 3 ? 1.0 / 30.0 : vmode == 4 ? 1.0 / 40.0 : 1.0 / 60.0;
+  if (capped && (s || madeira_present_limiter_enabled()))
+    ios_frame_limiter(madeira_present_limit_to(period));   /* the limit holds the game's own frames; the pictures come on top */
+  else if (capped)
+    min_dur = period;
+  if (madeira_frame_hooks_on()) ios_frame_encode_present(0);
+  madeira_log_present_cadence(s ? "presentVTInterp" : "presentVTWorker", 0.0);
+  atomic_fetch_add_explicit(&g_vti.outstanding, 1, memory_order_acq_rel);
+  [px retain];
+  [queue retain];
+  dispatch_async(madeira_vti_queue(), ^{ madeira_vti_job(queue, px, s, copy, has_prev, prev, prev_us, src, us, dt, min_dur); });
+  return 1;
+}
+
+/* The in-game menu's switch. on: 1, 0, or -1 for "as the game started". Returns what is in force (1 or 0). */
+int madeira_vti_set(int on) {
+  int v = on > 0 ? 1 : on < 0 ? -1 : 0, was = atomic_exchange_explicit(&g_vti.live, v, memory_order_relaxed);
+  if (v != was && atomic_load_explicit(&g_vti.want, memory_order_relaxed) > 0) {
+    dprintf(STDERR_FILENO, "[vt-interp] madeira-bcd live switch: %s\n", v ? "ON" : "OFF (the session is closed; switching on loads the model again)");
+    if (!v) {
+      atomic_store_explicit(&g_vti.attempts, 0, memory_order_relaxed);
+      if (atomic_load_explicit(&g_vti.state, memory_order_relaxed) != 1) madeira_vti_drop(0);
+    }
+  }
+  return atomic_load_explicit(&g_vti.want, memory_order_relaxed) > 0 && v != 0;
+}
+/* For the in-game menu: 0 = not asked for or switched off, 1 = the model is loading, 2 = ready and waiting (no picture in
+ * the last second), 3 = making pictures, 4 = not possible (madeira_vti_why says why). pair_ms: VideoToolbox's time a pair. */
+int madeira_vti_status(int *width, int *height, double *game_fps, double *generated_fps, double *pair_ms) {
+  int state = atomic_load_explicit(&g_vti.state, memory_order_relaxed);
+  if (width) *width = (int)atomic_load_explicit(&g_vti.w, memory_order_relaxed);
+  if (height) *height = (int)atomic_load_explicit(&g_vti.h, memory_order_relaxed);
+  if (game_fps) *game_fps = g_vti.game_fps;
+  if (generated_fps) *generated_fps = g_vti.generated_fps;
+  if (pair_ms) *pair_ms = g_vti.pair_ms;
+  if (atomic_load_explicit(&g_vti.want, memory_order_relaxed) <= 0 || atomic_load_explicit(&g_vti.live, memory_order_relaxed) == 0) return 0;
+  if (state < 0) return 4;
+  if (state == 2) return g_vti.generated_fps > 0.5 ? 3 : 2;
+  return 1;
+}
+/* Why no pictures can be made (status 4), as a sentence without a full stop. Returns its length. */
+int madeira_vti_why(char *out, int cap) {
+  if (!out || cap <= 0) return 0;
+  out[0] = 0;
+  if (madeira_vti_lock()) {
+    snprintf(out, (size_t)cap, "%s", g_vti.why);
+    pthread_mutex_unlock(&g_vti_mu);
+  }
+  return (int)strlen(out);
+}
+/* The game ended: the session and its model are given back. */
+void madeira_vti_session_ended(void) {
+  if (atomic_load_explicit(&g_vti.want, memory_order_relaxed) > 0) {
+    madeira_vti_drop(0);
+    atomic_store_explicit(&g_vti.attempts, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_vti.layer, NULL, memory_order_relaxed);
+    atomic_store_explicit(&g_vti.live, -1, memory_order_relaxed);
+  }
+  atomic_store_explicit(&g_vti.want, -1, memory_order_relaxed);   /* the next session reads its own MADEIRA_VT_INTERP */
+}
+
+/* ---- the probe: what this device's VideoToolbox does, without a game ---- */
+static void madeira_vti_say(char *out, int cap, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
+static void madeira_vti_say(char *out, int cap, const char *fmt, ...) {
+  char line[400];
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(line, sizeof line, fmt, ap);
+  va_end(ap);
+  if (out && cap > 0) {   /* the caller logs them (the app's log takes stderr only while a game runs) */
+    size_t used = strlen(out);
+    if (used + 2 < (size_t)cap) snprintf(out + used, (size_t)cap - used, "%s\n", line);
+  } else {
+    dprintf(STDERR_FILENO, "[vt-interp] probe: %s\n", line);
+  }
+}
+/* The test picture: a light bar of `bar` pixels at x on a dark ground (also for two planes of 4:2:0). */
+static void madeira_vti_paint(CVPixelBufferRef pb, unsigned x, unsigned bar) {
+  size_t w = CVPixelBufferGetWidth(pb), h = CVPixelBufferGetHeight(pb), row, col;
+  int planar = CVPixelBufferIsPlanar(pb);
+  if (CVPixelBufferLockBaseAddress(pb, 0) != kCVReturnSuccess) return;
+  if (planar) {
+    unsigned char *y = CVPixelBufferGetBaseAddressOfPlane(pb, 0), *c = CVPixelBufferGetBaseAddressOfPlane(pb, 1);
+    size_t ys = CVPixelBufferGetBytesPerRowOfPlane(pb, 0), cs = CVPixelBufferGetBytesPerRowOfPlane(pb, 1), ch = CVPixelBufferGetHeightOfPlane(pb, 1);
+    for (row = 0; y && row < h; row++) {
+      memset(y + row * ys, 48, w);
+      if (x < w) memset(y + row * ys + x, 220, x + bar <= w ? bar : w - x);
+    }
+    for (row = 0; c && row < ch; row++) memset(c + row * cs, 128, cs);
+  } else {
+    unsigned char *p = CVPixelBufferGetBaseAddress(pb);
+    size_t stride = CVPixelBufferGetBytesPerRow(pb);
+    for (row = 0; p && row < h; row++)
+      for (col = 0; col < w; col++) {
+        unsigned char v = (col >= x && col < x + bar) ? 220 : 48, *q = p + row * stride + col * 4;
+        q[0] = v; q[1] = v; q[2] = v; q[3] = 255;
+      }
+  }
+  CVPixelBufferUnlockBaseAddress(pb, 0);
+}
+/* Where the bar is in a picture: the middle of the light pixels of the middle row, or -1 when there are none. */
+static double madeira_vti_find(CVPixelBufferRef pb) {
+  size_t w = CVPixelBufferGetWidth(pb), h = CVPixelBufferGetHeight(pb), col, count = 0;
+  int planar = CVPixelBufferIsPlanar(pb);
+  double sum = 0.0;
+  if (CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) return -1.0;
+  {
+    const unsigned char *base = planar ? CVPixelBufferGetBaseAddressOfPlane(pb, 0) : CVPixelBufferGetBaseAddress(pb);
+    size_t stride = planar ? CVPixelBufferGetBytesPerRowOfPlane(pb, 0) : CVPixelBufferGetBytesPerRow(pb);
+    const unsigned char *row = base ? base + (h / 2) * stride : NULL;
+    for (col = 0; row && col < w; col++)
+      if ((planar ? row[col] : row[col * 4 + 1]) > 134) { sum += (double)col + 0.5; count++; }
+  }
+  CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+  return count ? sum / (double)count : -1.0;
+}
+static unsigned long long madeira_vti_footprint_mb(void) {
+  task_vm_info_data_t info;
+  mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+  if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count) != KERN_SUCCESS) return 0;
+  return (unsigned long long)(info.phys_footprint >> 20);
+}
+static int madeira_vti_cmp_double(const void *a, const void *b) {
+  double x = *(const double *)a, y = *(const double *)b;
+  return x < y ? -1 : x > y;
+}
+#if MADEIRA_VTI_BUILT
+/* One line of the ladder. kind 0: one picture between two; 1: three; 2: twice as large plus one picture; 3: one picture,
+ * put into a Metal command buffer. Returns 1 when the session started. */
+static int madeira_vti_probe_one(char *out, int cap, unsigned w, unsigned h, int kind) API_AVAILABLE(ios(26.0), macos(26.0)) {
+  static const char *names[4] = { "1 picture", "3 pictures", "2x larger + 1 picture", "1 picture, in a Metal command buffer" };
+  int started = 0;
+  @autoreleasepool {
+    VTLowLatencyFrameInterpolationConfiguration *config;
+    VTFrameProcessor *proc = nil;
+    NSError *err = nil;
+    CVPixelBufferRef src[MADEIRA_VTI_RING] = { NULL, NULL, NULL }, dst[3] = { NULL, NULL, NULL };
+    unsigned offered[16], fourcc, scale = kind == 2 ? 2 : 1, bar = w / 16, step = w / 32, k;
+    int count = 0, n = kind == 1 ? 3 : 1, ndst = kind == 2 ? 2 : n, i, good = 0, bad = 0, failed = 0, runs = 0;
+    double ms[16], load_ms, worst = 0.0;
+    unsigned long long before = madeira_vti_footprint_mb(), after;
+    struct timespec t0, t1;
+    char four[8], list[160] = "", note[160] = "";
+    id<MTLDevice> dev = nil;
+    id<MTLCommandQueue> queue = nil;
+    if (kind == 2)
+      config = [[[VTLowLatencyFrameInterpolationConfiguration alloc] initWithFrameWidth:w frameHeight:h spatialScaleFactor:2] autorelease];
+    else
+      config = [[[VTLowLatencyFrameInterpolationConfiguration alloc] initWithFrameWidth:w frameHeight:h numberOfInterpolatedFrames:n == 3 ? 2 : 1] autorelease];
+    if (!config) { madeira_vti_say(out, cap, "%ux%u, %s: refused (no configuration for this size)", w, h, names[kind]); return 0; }
+    for (NSNumber *f in config.frameSupportedPixelFormats) {
+      if (count < 16) offered[count++] = f.unsignedIntValue;
+      snprintf(list + strlen(list), sizeof list - strlen(list), "%s'%s'", list[0] ? " " : "", madeira_vti_fourcc(f.unsignedIntValue, four));
+    }
+    fourcc = madeira_vti_pick(offered, count);
+    if (!fourcc) { madeira_vti_say(out, cap, "%ux%u, %s: pixel formats %s -- none of BGRA, 420f, 420v", w, h, names[kind], list[0] ? list : "(none)"); return 0; }
+    proc = [[[VTFrameProcessor alloc] init] autorelease];
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    if (!proc || ![proc startSessionWithConfiguration:config error:&err]) {
+      madeira_vti_say(out, cap, "%ux%u, %s: the session did not start (%s)", w, h, names[kind], err ? err.localizedDescription.UTF8String : "no reason given");
+      return 0;
+    }
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    started = 1;
+    load_ms = (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
+    for (i = 0; i < MADEIRA_VTI_RING; i++) src[i] = madeira_vti_buffer(config.sourcePixelBufferAttributes, fourcc, w, h);
+    for (i = 0; i < ndst; i++) dst[i] = madeira_vti_buffer(config.destinationPixelBufferAttributes, fourcc, w * scale, h * scale);
+    if (kind == 3) { dev = [MTLCreateSystemDefaultDevice() autorelease]; queue = [[dev newCommandQueue] autorelease]; }
+    if (!src[0] || !src[1] || !src[2] || !dst[0] || (ndst > 1 && !dst[1]) || (ndst > 2 && !dst[2]) || (kind == 3 && !queue)) {
+      madeira_vti_say(out, cap, "%ux%u, %s: no pixel buffers of format '%s'", w, h, names[kind], madeira_vti_fourcc(fourcc, four));
+    } else {
+      madeira_vti_paint(src[0], madeira_vti_bar_x(0, w, bar, step), bar);
+      for (k = 1; k <= 10 && failed < 3; k++) {   /* ten pairs, with the buffers going round as they do in a game */
+        static const double phase1[1] = { 0.5 }, phase3[3] = { 0.25, 0.5, 0.75 };
+        const double *phase = n == 3 ? phase3 : phase1;
+        int cur = (int)(k % MADEIRA_VTI_RING), prev = (int)((k - 1) % MADEIRA_VTI_RING), ok = 0;
+        unsigned x0 = madeira_vti_bar_x(k - 1, w, bar, step), x1 = madeira_vti_bar_x(k, w, bar, step);
+        NSMutableArray<NSNumber *> *phases = [NSMutableArray array];
+        NSMutableArray<VTFrameProcessorFrame *> *dests = [NSMutableArray array];
+        VTFrameProcessorFrame *sf, *pf;
+        VTLowLatencyFrameInterpolationParameters *params;
+        madeira_vti_paint(src[cur], x1, bar);
+        sf = [[[VTFrameProcessorFrame alloc] initWithBuffer:src[cur] presentationTimeStamp:CMTimeMake((int64_t)k * 33333, 1000000)] autorelease];
+        pf = [[[VTFrameProcessorFrame alloc] initWithBuffer:src[prev] presentationTimeStamp:CMTimeMake((int64_t)(k - 1) * 33333, 1000000)] autorelease];
+        for (i = 0; i < n; i++) {
+          VTFrameProcessorFrame *df = [[[VTFrameProcessorFrame alloc] initWithBuffer:dst[i]
+                                          presentationTimeStamp:CMTimeMake((int64_t)(k - 1) * 33333 + (int64_t)(33333.0 * phase[i]), 1000000)] autorelease];
+          if (df) { [dests addObject:df]; [phases addObject:@((float)phase[i])]; }
+        }
+        if (kind == 2) {   /* the enlarged copy of the frame itself is the last destination */
+          VTFrameProcessorFrame *df = [[[VTFrameProcessorFrame alloc] initWithBuffer:dst[1] presentationTimeStamp:CMTimeMake((int64_t)k * 33333, 1000000)] autorelease];
+          if (df) [dests addObject:df];
+        }
+        params = (sf && pf && (int)dests.count == ndst)
+          ? [[[VTLowLatencyFrameInterpolationParameters alloc] initWithSourceFrame:sf previousFrame:pf interpolationPhase:phases destinationFrames:dests] autorelease] : nil;
+        err = nil;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        if (params && kind == 3) {
+          id<MTLCommandBuffer> cb = [queue commandBuffer];
+          int waited = 0;
+          @try {
+            [proc processWithCommandBuffer:cb parameters:params];
+            [cb commit];
+            while (cb.status < MTLCommandBufferStatusCompleted && waited++ < 2000) usleep(1000);
+            ok = cb.status == MTLCommandBufferStatusCompleted;
+            if (!ok) snprintf(note, sizeof note, "; command buffer status %lu%s%s", (unsigned long)cb.status, cb.error ? ": " : "",
+                              cb.error ? cb.error.localizedDescription.UTF8String : "");
+          } @catch (NSException *ex) {
+            snprintf(note, sizeof note, "; it raised %s", ex.name.UTF8String);
+          }
+        } else if (params) {
+          ok = [proc processWithParameters:params error:&err];
+          if (!ok) snprintf(note, sizeof note, "; %s", err ? err.localizedDescription.UTF8String : "no reason given");
+        } else snprintf(note, sizeof note, "; the frames were not accepted");
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        if (!ok) { failed++; continue; }
+        if (k > 2 && runs < 16) {   /* the first two pairs warm it up */
+          ms[runs] = (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
+          if (ms[runs] > worst) worst = ms[runs];
+          runs++;
+        }
+        if (x1 > x0)   /* not the pair where the bar wraps */
+          for (i = 0; i < n; i++) {
+            double want = ((double)x0 + ((double)x1 - (double)x0) * phase[i] + (double)bar / 2.0) * (double)scale, got = madeira_vti_find(dst[i]);
+            if (got >= 0.0 && fabs(got - want) <= (double)(step * scale) / 4.0 + 2.0) good++; else bad++;
+          }
+      }
+      [proc endSession];
+      after = madeira_vti_footprint_mb();
+      if (runs) {
+        qsort(ms, (size_t)runs, sizeof ms[0], madeira_vti_cmp_double);
+        madeira_vti_say(out, cap, "%ux%u, %s: works. Format '%s' (offered: %s), model loaded in %.0f ms, %.1f ms a pair (middle of %d; longest %.1f), "
+                                  "bar in place in %d of %d pictures, memory +%lld MB%s",
+                        w, h, names[kind], madeira_vti_fourcc(fourcc, four), list, load_ms, ms[runs / 2], runs, worst, good, good + bad,
+                        (long long)after - (long long)before, failed ? note : "");
+      } else {
+        madeira_vti_say(out, cap, "%ux%u, %s: the session started (format '%s', %.0f ms) but no pair was processed%s", w, h, names[kind],
+                        madeira_vti_fourcc(fourcc, four), load_ms, note);
+      }
+      proc = nil;
+    }
+    if (proc) [proc endSession];
+    for (i = 0; i < MADEIRA_VTI_RING; i++) if (src[i]) CVPixelBufferRelease(src[i]);
+    for (i = 0; i < 3; i++) if (dst[i]) CVPixelBufferRelease(dst[i]);
+  }
+  return started;
+}
+#endif
+/* The whole ladder. Slow (tens of seconds: every line loads a model): call it from a background thread, not while a game
+ * runs. out gets its lines, one a line (without a buffer they go to stderr). Returns how many lines of the ladder worked. */
+int madeira_vti_probe(char *out, int cap) {
+  int worked = 0;
+  if (out && cap > 0) out[0] = 0;
+#if MADEIRA_VTI_BUILT
+  if (MADEIRA_VTI_AVAILABLE) {
+    static const unsigned sizes[6][2] = { { 640, 360 }, { 960, 540 }, { 1280, 720 }, { 1600, 900 }, { 1920, 1080 }, { 2560, 1440 } };
+    int kind, i;
+    BOOL supported = [VTLowLatencyFrameInterpolationConfiguration isSupported];
+    madeira_vti_say(out, cap, "VideoToolbox low-latency frame interpolation: %s on this device", supported ? "supported" : "NOT supported");
+    if ([(id)[VTLowLatencyFrameInterpolationConfiguration class] respondsToSelector:@selector(maximumDimensions)]) {
+      CMVideoDimensions most = [VTLowLatencyFrameInterpolationConfiguration maximumDimensions];
+      madeira_vti_say(out, cap, "largest picture it says it takes: %dx%d", (int)most.width, (int)most.height);
+    }
+    if ([(id)[VTLowLatencyFrameInterpolationConfiguration class] respondsToSelector:@selector(minimumDimensions)]) {
+      CMVideoDimensions least = [VTLowLatencyFrameInterpolationConfiguration minimumDimensions];
+      madeira_vti_say(out, cap, "smallest picture it says it takes: %dx%d", (int)least.width, (int)least.height);
+    }
+    if (!supported) return 0;
+    for (kind = 0; kind < 3; kind++) {
+      int misses = 0;
+      for (i = 0; i < 6 && misses < 2; i++) {   /* two sizes in a row that do not start: the larger ones are not tried */
+        if (madeira_vti_probe_one(out, cap, sizes[i][0], sizes[i][1], kind)) { worked++; misses = 0; } else misses++;
+      }
+    }
+    worked += madeira_vti_probe_one(out, cap, 1280, 720, 3);
+    madeira_vti_say(out, cap, "done: %d line(s) worked", worked);
+    return worked;
+  }
+#endif
+  madeira_vti_say(out, cap, "VideoToolbox low-latency frame interpolation needs iOS 26 on a device");
+  return 0;
+}
+
 static NTSTATUS
 _MTLCommandBuffer_presentDrawable(void *obj) {
   struct unixcall_generic_obj_obj_noret *params = obj;
@@ -3974,7 +6986,13 @@ _MTLCommandBuffer_presentDrawable(void *obj) {
     wmtr_call(RM_OP_PRESENT_DRAWABLE, &a, sizeof a, 0, 0, 0);
     return STATUS_SUCCESS;
   }
-  int mode = g_madeira_vsync_mode;
+  if (madeira_pfx_proxy((id)params->arg) && !g_pfx_tls.deferred) {   /* madeira-bcd: present-fx: a stand-in is presented when this buffer is committed */
+    madeira_pfx_defer((id<MTLCommandBuffer>)params->handle, (MadeiraPFXDrawable *)params->arg, 0, 0.0);
+    return STATUS_SUCCESS;
+  }
+  madeira_app_wait_active("present");   /* madeira-bcd: pause while inactive */
+  int mode = madeira_lsfg_present_mode(g_madeira_vsync_mode, atomic_load_explicit(&g_lsfg_shown, memory_order_relaxed),
+                                       g_madeira_panel_hz);   /* madeira-bcd: lsfg pacing: the game's own mode unless frames are being added */
   {   /* madeira-bcd fps-gov (tools/patch-winemetal-fps-cap.py): the governor's frame cap, opt-in */
     extern unsigned long long ios_fps_cap_dxmt_pace(void);
     unsigned long long fps_cap_ns = ios_fps_cap_dxmt_pace();
@@ -3984,11 +7002,17 @@ _MTLCommandBuffer_presentDrawable(void *obj) {
   /* ml1050: this call IS the frame boundary on the encode thread. */
   if (madeira_frame_hooks_on())
     ios_frame_encode_present(0);
+  madeira_gt_note_present(params->handle);   /* madeira-bcd: gpu trace */
+  madeira_fgl_idle();   /* madeira-bcd: frame generation, live control: switched off from the menu, its pictures are given back */
   /* Frame generation presents both frames itself (madeira_fg_present). */
   if (mode != 2 && madeira_fg_enabled() &&
       madeira_fg_present((id<MTLCommandBuffer>)params->handle, (id<CAMetalDrawable>)params->arg)) {
     madeira_log_present_cadence("presentFramegen", 0.0);
     return STATUS_SUCCESS;
+  }
+  if (madeira_pfx_proxy((id)params->arg)) {   /* madeira-bcd: present-fx: the picture goes into a real drawable now, and that is presented below */
+    params->arg = (obj_handle_t)madeira_pfx_resolve((id<MTLCommandBuffer>)params->handle, (MadeiraPFXDrawable *)params->arg);
+    if (!params->arg) return STATUS_SUCCESS;
   }
   if ((mode == 1 || mode == 3 || mode == 4) && madeira_present_limiter_enabled()) {
     /* Opt-in precise pacing: hold the producer to the deadline and then ask
@@ -4030,7 +7054,12 @@ _MTLCommandBuffer_presentDrawable(void *obj) {
 static NTSTATUS
 _MTLCommandBuffer_presentDrawableAfterMinimumDuration(void *obj) {
   struct unixcall_generic_obj_obj_double_noret *params = obj;
+  if (madeira_pfx_proxy((id)params->arg0)) {   /* madeira-bcd: present-fx: as in MTLCommandBuffer_presentDrawable */
+    madeira_pfx_defer((id<MTLCommandBuffer>)params->handle, (MadeiraPFXDrawable *)params->arg0, 1, params->arg1);
+    return STATUS_SUCCESS;
+  }
   madeira_log_present_cadence("presentDrawableAfterMinDuration", params->arg1);
+  madeira_gt_note_present(params->handle);   /* madeira-bcd: gpu trace */
   [(id<MTLCommandBuffer>)params->handle presentDrawable:(id<MTLDrawable>)params->arg0
                                    afterMinimumDuration:params->arg1];
   return STATUS_SUCCESS;
@@ -4162,24 +7191,59 @@ static const int SIGNALS[] = {
 #endif
 };
 
+#include "fx_wmt_v1.h"
+#include "fx_completed.h"
 static NTSTATUS
 _MTLDevice_newTemporalScaler(void *obj) {
   struct unixcall_mtldevice_newfxtemporalscaler *params = obj;
   MTLFXTemporalScalerDescriptor *desc = [[MTLFXTemporalScalerDescriptor alloc] init];
   const struct WMTFXTemporalScalerInfo *info = params->info.ptr;
+  const struct bcd_wmt_info *extra = BCD_FX_TAGGED(info->input_width) ? (const struct bcd_wmt_info *)info : NULL;
+  int sdk27 = 0;
+  if (extra) {
+#if __IPHONE_OS_VERSION_MAX_ALLOWED >= 270000 || __MAC_OS_X_VERSION_MAX_ALLOWED >= 270000
+    if (@available(iOS 27.0, macOS 27.0, *)) {
+      desc.outputResolutionMotionVectorsEnabled = extra->output_motion != 0;
+      desc.jitteredMotionVectorsEnabled = extra->jittered != 0;
+      sdk27 = 1;
+    }
+#endif
+    if (@available(iOS 17.4,macOS 14.4,*)) {
+      if (extra->mask_format) {
+        desc.reactiveMaskTextureEnabled=YES;
+        desc.reactiveMaskTextureFormat=(MTLPixelFormat)extra->mask_format;
+      }
+    }
+    if (!sdk27 && (extra->output_motion || extra->jittered)) {
+      [desc release];
+      params->ret = 0;
+      return STATUS_SUCCESS;
+    }
+    if (@available(iOS 17, macOS 14, *)) {
+      id<MTLDevice> dev = (id<MTLDevice>)params->device;
+      float lo = [MTLFXTemporalScalerDescriptor supportedInputContentMinScaleForDevice:dev];
+      float hi = [MTLFXTemporalScalerDescriptor supportedInputContentMaxScaleForDevice:dev];
+      if (lo <= 0 || hi < lo || lo > info->input_content_min_scale || hi < info->input_content_max_scale) {
+        fprintf(stderr,"[fx-metal] scale outside hardware range %.3f..%.3f\n",lo,hi);
+        [desc release];
+        params->ret = 0;
+        return STATUS_SUCCESS;
+      }
+    }
+  }
   desc.colorTextureFormat = to_metal_pixel_format(info->color_format);
   desc.outputTextureFormat = to_metal_pixel_format(info->output_format);
   desc.depthTextureFormat = to_metal_pixel_format(info->depth_format);
   desc.motionTextureFormat = to_metal_pixel_format(info->motion_format);
-  desc.inputWidth = info->input_width;
+  desc.inputWidth = extra ? BCD_FX_DIM(info->input_width) : info->input_width;
   desc.inputHeight = info->input_height;
   desc.outputWidth = info->output_width;
   desc.outputHeight = info->output_height;
   desc.inputContentMaxScale = info->input_content_max_scale;
   desc.inputContentMinScale = info->input_content_min_scale;
   desc.inputContentPropertiesEnabled = info->input_content_properties_enabled;
-  #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
-  if (@available(macOS 15, *)) {
+  #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000 || __IPHONE_OS_VERSION_MAX_ALLOWED >= 180000
+  if (@available(macOS 15, iOS 18, *)) {
     desc.requiresSynchronousInitialization = info->requires_synchronous_initialization;
   }
   #endif
@@ -4195,6 +7259,13 @@ _MTLDevice_newTemporalScaler(void *obj) {
   }
 
   params->ret = (obj_handle_t)[desc newTemporalScalerWithDevice:(id<MTLDevice>)params->device];
+  if (extra) {
+    id<MTLFXTemporalScaler> fx = (id<MTLFXTemporalScaler>)params->ret;
+    fprintf(stderr, "[fx-metal] temporal=%d api27=%d outputMV=%d jittered=%d target=%lux%lu usage=%lu/%lu/%lu/%lu\n",
+        fx!=nil,sdk27,extra->output_motion,extra->jittered,(unsigned long)desc.outputWidth,(unsigned long)desc.outputHeight,
+        (unsigned long)fx.colorTextureUsage,(unsigned long)fx.depthTextureUsage,(unsigned long)fx.motionTextureUsage,
+        (unsigned long)fx.outputTextureUsage);
+  }
 
   if (@available(macOS 16, *)) {} else {
     for (unsigned int i = 0; i < sizeof(SIGNALS) / sizeof(int); i++)
@@ -4217,6 +7288,10 @@ _MTLDevice_newSpatialScaler(void *obj) {
   desc.outputWidth = info->output_width;
   desc.outputHeight = info->output_height;
   params->ret = (obj_handle_t)[desc newSpatialScalerWithDevice:(id<MTLDevice>)params->device];
+  if (getenv("BCD_FX_PATH"))
+    fprintf(stderr, "[fx-metal] spatial=%d input=%lux%lu target=%lux%lu\n",
+        params->ret!=0,(unsigned long)desc.inputWidth,(unsigned long)desc.inputHeight,
+        (unsigned long)desc.outputWidth,(unsigned long)desc.outputHeight);
   [desc release];
   return STATUS_SUCCESS;
 }
@@ -4233,7 +7308,28 @@ _MTLCommandBuffer_encodeTemporalScale(void *obj) {
   scaler.exposureTexture = (id<MTLTexture>)params->exposure;
   scaler.fence = (id<MTLFence>)params->fence;
   const struct WMTFXTemporalScalerProps *props = params->props.ptr;
-  scaler.inputContentWidth = props->input_content_width;
+  if (BCD_FX_TAGGED(props->input_content_width)) {
+    scaler.inputContentWidth = BCD_FX_DIM(props->input_content_width);
+    const struct bcd_wmt_props *frame=(const struct bcd_wmt_props *)props;
+    if (@available(iOS 17.4,macOS 14.4,*)) {
+      if (frame->mask) scaler.reactiveMaskTexture=(id<MTLTexture>)frame->mask;
+    }
+#if __IPHONE_OS_VERSION_MAX_ALLOWED >= 270000 || __MAC_OS_X_VERSION_MAX_ALLOWED >= 270000
+    if (@available(iOS 27.0, macOS 27.0, *)) {
+      const struct bcd_wmt_props *origins = (const struct bcd_wmt_props *)props;
+      scaler.colorContentOffsetX = origins->cx; scaler.colorContentOffsetY = origins->cy;
+      scaler.depthContentOffsetX = origins->dx; scaler.depthContentOffsetY = origins->dy;
+      scaler.motionContentOffsetX = origins->mx; scaler.motionContentOffsetY = origins->my;
+      if (frame->mask) {
+        scaler.reactiveMaskContentOffsetX=frame->rx;
+        scaler.reactiveMaskContentOffsetY=frame->ry;
+      }
+      scaler.outputOffsetX = origins->ox; scaler.outputOffsetY = origins->oy;
+    }
+#endif
+  } else {
+    scaler.inputContentWidth = props->input_content_width;
+  }
   scaler.inputContentHeight = props->input_content_height;
   scaler.reset = props->reset;
   scaler.depthReversed = props->depth_reversed;
@@ -4243,6 +7339,8 @@ _MTLCommandBuffer_encodeTemporalScale(void *obj) {
   scaler.jitterOffsetY = props->jitter_offset_y;
   scaler.preExposure = props->pre_exposure;
   [scaler encodeToCommandBuffer:cmdbuf];
+  if (BCD_FX_TAGGED(props->input_content_width))
+    bcd_fx_completed(cmdbuf,0,BCD_FX_DIM(props->input_content_width),props->input_content_height,scaler.outputWidth,scaler.outputHeight);
   return STATUS_SUCCESS;
 }
 
@@ -4255,6 +7353,7 @@ _MTLCommandBuffer_encodeSpatialScale(void *obj) {
   scaler.outputTexture = (id<MTLTexture>)params->output;
   scaler.fence = (id<MTLFence>)params->fence;
   [scaler encodeToCommandBuffer:cmdbuf];
+  bcd_fx_completed(cmdbuf,1,scaler.inputWidth,scaler.inputHeight,scaler.outputWidth,scaler.outputHeight);
   return STATUS_SUCCESS;
 }
 
@@ -4370,6 +7469,14 @@ _MetalLayer_nextDrawable(void *obj) {
    * complete (render server not compositing the layer), all 3 pool
    * drawables stay owned by the presentation queue and this call blocks
    * its full 1s timeout — the observed ~1 present/s black-screen pacing. */
+  if (madeira_pfx_on()) {   /* madeira-bcd: present-fx: a picture of the game's size stands in for the drawable until the frame is committed */
+    id pfx_stand_in = nil;
+    int pfx_how = madeira_pfx_next((CAMetalLayer *)params->handle, &pfx_stand_in);
+    if (pfx_how) {
+      params->ret = pfx_how > 0 ? (obj_handle_t)pfx_stand_in : 0;
+      return STATUS_SUCCESS;
+    }
+  }
   struct timespec t0, t1;
   clock_gettime(CLOCK_MONOTONIC, &t0);
   params->ret = (obj_handle_t)[(CAMetalLayer *)params->handle nextDrawable];
@@ -4409,6 +7516,8 @@ _MTLDevice_supportsFXTemporalScaler(void *obj) {
   return STATUS_SUCCESS;
 }
 
+static void deck_ext_pressure_install_observer(void);
+
 static NTSTATUS
 _MetalLayer_setProps(void *obj) {
   struct unixcall_generic_obj_constptr_noret *params = obj;
@@ -4422,16 +7531,22 @@ _MetalLayer_setProps(void *obj) {
   }
   CAMetalLayer *layer = (CAMetalLayer *)params->handle;
   const struct WMTLayerProps *props = params->arg.ptr;
+  deck_ext_pressure_install_observer();
   execute_on_main(^{
     layer.device = (id<MTLDevice>)props->device;
     layer.opaque = props->opaque;
-    layer.framebufferOnly = madeira_fg_enabled() ? NO : props->framebuffer_only;   /* frame generation reads the drawable */
+    layer.framebufferOnly = (madeira_fg_enabled() || madeira_fgl_mode() || madeira_postfx_active())
+                            ? NO : props->framebuffer_only;   /* FG/VT-Interp/PresentFX/PostFX read or blit drawable */
     layer.contentsScale = props->contents_scale;
 #if !TARGET_OS_IOS
     layer.displaySyncEnabled = props->display_sync_enabled;
 #endif
-    layer.drawableSize = CGSizeMake(props->drawable_width, props->drawable_height);
+    layer.drawableSize = madeira_pfx_layer_size(layer, props->drawable_width, props->drawable_height);   /* madeira-bcd: present-fx: the enlarged size where it upscales; else the size given, as before */
     layer.pixelFormat = to_metal_pixel_format(props->pixel_format);
+#if TARGET_OS_IOS
+    if (layer.EDRMetadata && !deck_hdr_pixel_format(layer.pixelFormat))
+      deck_apply_hdr(layer, NO, NULL);
+#endif
   });
   return STATUS_SUCCESS;
 }
@@ -4479,6 +7594,7 @@ _MetalLayer_getProps(void *obj) {
 #endif
   props->drawable_height = layer.drawableSize.height;
   props->drawable_width = layer.drawableSize.width;
+  madeira_pfx_virtual_size(layer, &props->drawable_width, &props->drawable_height);   /* madeira-bcd: present-fx: the size the game's side asked for */
   props->pixel_format = layer.pixelFormat;
   return STATUS_SUCCESS;
 }
@@ -5412,10 +8528,43 @@ thunk32_DXSOCompile(void *args) {
 
 #endif /* DXMT_NATIVE */
 
+/* madeira-bcd: gpu-error info (night round 2026-11-11, T3 S14: Sekiro's 10-33 s GPU recovery stalls, every buffer an InnocentVictim and the culprit in no log):
+ * one line for the first 8 failed command buffers (then every 64th) with what tells a victim from a culprit. Reads only. */
+static void
+madeira_gpu_error_note(id<MTLCommandBuffer> cb, NSError *err) {
+  static unsigned total, victims;
+  static uint64_t first_ns;
+  unsigned n = __atomic_add_fetch(&total, 1, __ATOMIC_RELAXED);
+  uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+  if (n == 1)
+    first_ns = now;
+  @autoreleasepool {
+    NSString *text = [err localizedDescription];
+    NSError *under = [[err userInfo] objectForKey:NSUnderlyingErrorKey];
+    int victim = [text rangeOfString:@"InnocentVictim"].location != NSNotFound;
+    unsigned v = victim ? __atomic_add_fetch(&victims, 1, __ATOMIC_RELAXED) : __atomic_load_n(&victims, __ATOMIC_RELAXED);
+    if (n > 8 && (n & 63) != 0)
+      return;
+    NSProcessInfoThermalState th = [[NSProcessInfo processInfo] thermalState];
+    const char *ths = th == NSProcessInfoThermalStateNominal ? "nominal" : th == NSProcessInfoThermalStateFair ? "fair"
+                      : th == NSProcessInfoThermalStateSerious ? "serious" : "critical";
+    NSString *label = [cb label];
+    fprintf(stderr, "[gpu-error] madeira-bcd #%u (%s): code=%ld domain=%s underlying=%ld label=%s gpu=[%.3f,%.3f] kernel=[%.3f,%.3f] "
+            "thermal=%s low-power=%d errors=%u victims=%u since-first=%.1fs\n",
+            n, victim ? "victim" : "other", (long)[err code], [[err domain] UTF8String] ? [[err domain] UTF8String] : "?",
+            under ? (long)[under code] : -1L, label && [label length] ? [label UTF8String] : "(none)",
+            [cb GPUStartTime], [cb GPUEndTime], [cb kernelStartTime], [cb kernelEndTime], ths,
+            (int)[[NSProcessInfo processInfo] isLowPowerModeEnabled], n, v, (double)(now - first_ns) / 1e9);
+  }
+}
+
 static NTSTATUS
 _MTLCommandBuffer_error(void *obj) {
   struct unixcall_generic_obj_obj_ret *params = obj;
-  params->ret = (obj_handle_t)[(id<MTLCommandBuffer>)params->handle error];
+  NSError *err = [(id<MTLCommandBuffer>)params->handle error];
+  params->ret = (obj_handle_t)err;
+  if (err)
+    madeira_gpu_error_note((id<MTLCommandBuffer>)params->handle, err);
   return STATUS_SUCCESS;
 }
 
@@ -5484,6 +8633,12 @@ _MetalLayer_setColorSpace(void *obj) {
   struct unixcall_generic_obj_uint64_uint64_ret *params = obj;
   CAMetalLayer *layer = (CAMetalLayer *)params->handle;
   enum WMTColorSpace colorspace = params->arg;
+#if TARGET_OS_IOS
+  if (colorspace == WMTColorSpaceHDR_PQ) {
+    execute_on_main(^{ params->ret = deck_apply_hdr(layer, YES, NULL); });
+    return STATUS_SUCCESS;
+  }
+#endif
   CFStringRef name = GetColorSpaceName(colorspace);
   params->ret = false;
   if (!name)
@@ -5493,6 +8648,9 @@ _MetalLayer_setColorSpace(void *obj) {
     return STATUS_SUCCESS;
   execute_on_main(^{
     layer.colorspace = ref;
+#if TARGET_OS_IOS
+    layer.EDRMetadata = nil;
+#endif
     layer.wantsExtendedDynamicRangeContent = WMT_COLORSPACE_IS_HDR(colorspace);
     CGColorSpaceRelease(ref);
   });
@@ -5599,10 +8757,22 @@ _WMTGetDisplayDescription(void *obj) {
   struct unixcall_generic_obj_ptr_noret *params = obj;
   struct WMTDisplayDescription *desc_out = params->arg.ptr;
 #if TARGET_OS_IOS
-  (void)params;
-  desc_out->maximum_edr_color_component_value = 1.0;
-  desc_out->maximum_reference_edr_color_component_value = 0.0;
-  desc_out->maximum_potential_edr_color_component_value = 1.0;
+  memset(desc_out, 0, sizeof(*desc_out));
+  execute_on_main(^{
+    extern CAMetalLayer *madeira_display_layer(void);
+    DeckDisplay display = deck_display(madeira_display_layer());
+    /* Output chromaticities describe the panel gamut, not the container. */
+    desc_out->red_primaries[0] = display.p3 ? .680f : .640f;
+    desc_out->red_primaries[1] = display.p3 ? .320f : .330f;
+    desc_out->green_primaries[0] = display.p3 ? .265f : .300f;
+    desc_out->green_primaries[1] = display.p3 ? .690f : .600f;
+    desc_out->blue_primaries[0] = .150f;
+    desc_out->blue_primaries[1] = .060f;
+    desc_out->white_points[0] = .3127f;
+    desc_out->white_points[1] = .3290f;
+    desc_out->maximum_edr_color_component_value = display.current;
+    desc_out->maximum_potential_edr_color_component_value = wmtr_enabled() ? 1.0f : display.potential;
+  });
 #else
   CGDirectDisplayID display_id = params->handle;
   ColorSyncProfileRef profile = ColorSyncProfileCreateWithDisplayID(display_id);
@@ -5640,7 +8810,13 @@ _MetalLayer_getEDRValue(void *obj) {
   value->maximum_edr_color_component_value = 1.0;
   value->maximum_potential_edr_color_component_value = 1.0;
 
-#if !TARGET_OS_IOS
+#if TARGET_OS_IOS
+  if (!wmtr_enabled()) execute_on_main(^{
+    DeckDisplay display = deck_display(layer);
+    value->maximum_edr_color_component_value = display.current;
+    value->maximum_potential_edr_color_component_value = display.potential;
+  });
+#else
   if (![layer.delegate isKindOfClass:NSView.class])
     return STATUS_SUCCESS;
 
@@ -5701,7 +8877,9 @@ _MTLLibrary_newFunctionWithConstants(void *obj) {
   for (uint64_t i = 0; i < params->num_constants; i++)
     [values setConstantValue:constants[i].data.ptr type:(MTLDataType)constants[i].type atIndex:constants[i].index];
 
-  params->ret = (obj_handle_t)[library newFunctionWithName:name constantValues:values error:&err];
+  id<MTLFunction> fn = [library newFunctionWithName:name constantValues:values error:&err];
+  if (fn) deck_arch_tag_function(fn, library, name, values);
+  params->ret = (obj_handle_t)fn;
   params->ret_error = (obj_handle_t)err;
   [name release];
   [values release];
@@ -5759,7 +8937,14 @@ _WMTQueryDisplaySettingForLayer(void *obj) {
 
   params->version = 0;
 #if TARGET_OS_IOS
+  /* No display override on iOS. Supply a neutral shader scale, not stack
+   * garbage. Core Animation handles changes in headroom after presentation.
+   * Never synchronously enter UIKit from this per-frame call. */
   (void)layer;
+  if (hdr_metadata_out) memset(hdr_metadata_out, 0, sizeof(*hdr_metadata_out));
+  params->colorspace = WMTColorSpaceSRGB;
+  params->edr_value.maximum_edr_color_component_value = 1.0f;
+  params->edr_value.maximum_potential_edr_color_component_value = 1.0f;
   return STATUS_SUCCESS;
 #else
   if (![layer.delegate isKindOfClass:NSView.class])
@@ -5978,7 +9163,18 @@ _MTLBuffer_updateContents(void *obj) {
     }
     return STATUS_SUCCESS;
   }
-  memcpy((void *)((char *)[(id<MTLBuffer>)params->buffer contents] + params->offset), params->data.ptr, params->length);
+  id<MTLBuffer> local = (id<MTLBuffer>)params->buffer;
+  char *contents = [local contents];
+#if TARGET_OS_IOS
+  if (!contents && params->length) {
+    static _Atomic unsigned reports;
+    if (atomic_fetch_add_explicit(&reports, 1, memory_order_relaxed) < 8)
+      fprintf(stderr, "[wmt-buffer] local update unavailable buffer=%s storage=%lu capacity=%llu offset=%llu length=%llu\n",
+              local ? "no-CPU-mapping" : "missing", (unsigned long)[local storageMode], (unsigned long long)[local length],
+              (unsigned long long)params->offset, (unsigned long long)params->length);
+  }
+#endif
+  memcpy(contents + params->offset, params->data.ptr, params->length);
 #if !TARGET_OS_IOS
   /* Managed storage mode doesn't exist on iOS (unified memory). */
   if ([(id<MTLBuffer>)params->buffer storageMode] == MTLStorageModeManaged)
@@ -7235,6 +10431,17 @@ static uint32_t madeira_scn_get(struct madeira_scn_io *io) {
   return off == io->len ? 1u : 3u;
 }
 
+static int madeira_scn_diag_enabled(void) {
+  static _Atomic int v = -1;
+  int c = atomic_load_explicit(&v, memory_order_relaxed);
+  if (c < 0) {
+    const char *e = getenv("MADEIRA_SCN_DIAG");
+    c = (e && e[0] == '1') ? 1 : 0;
+    atomic_store_explicit(&v, c, memory_order_relaxed);
+  }
+  return c;
+}
+
 static uint32_t madeira_scn_put(const struct madeira_scn_io *io) {
   char name[64], tmp[96], bucket[4];
   const unsigned char *b = (const unsigned char *)(uintptr_t)io->data;
@@ -7262,10 +10469,13 @@ static uint32_t madeira_scn_put(const struct madeira_scn_io *io) {
   }
   if (close(fd) != 0) ok = 0;
   if (ok) {
-    /* A count only: an entry already there was converted twice, by two threads
-     * that missed the same key at once (or an earlier run's file is replaced). */
-    struct stat st;
-    int again = fstatat(dfd, name, &st, 0) == 0;
+    /* A diagnostic count only: gate the extra fstatat behind MADEIRA_SCN_DIAG=1
+     * so cold-cache stores skip ~29,000 redundant syscalls. */
+    int again = 0;
+    if (madeira_scn_diag_enabled()) {
+      struct stat st;
+      again = fstatat(dfd, name, &st, 0) == 0;
+    }
     if (renameat(dfd, tmp, dfd, name) == 0) {
       if (again) {
         uint64_t n = atomic_fetch_add_explicit(&madeira_scn_again, 1, memory_order_relaxed) + 1;
@@ -7306,6 +10516,351 @@ static uint32_t madeira_rp_store(const struct madeira_rp_store_req *r) {
   if (r->depth != 0xff) [enc setDepthStoreAction:(MTLStoreAction)r->depth];
   if (r->stencil != 0xff) [enc setStencilStoreAction:(MTLStoreAction)r->stencil];
   return 1;
+}
+
+static os_unfair_lock g_wmt_resset_lock;
+
+/* ---- GLaDiOS Metal 4 execution backend (MadeiraCtl op 50..62) ----------- */
+#define DECK_MTL4_MAX_QUEUES 32u
+static pthread_mutex_t g_deck_mtl4_tbl_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct {
+  DeckMTL4Queue *q;
+  uint32_t gen;
+} g_deck_mtl4_queues[DECK_MTL4_MAX_QUEUES];
+static uint32_t g_deck_mtl4_next_gen = 1u;
+static DeckMTL4Stats g_deck_mtl4_retired_stats;
+static DeckMTL4FeedbackQuery g_deck_mtl4_retired_fb;
+
+static inline uint64_t deck_mtl4_encode_qhandle(uint32_t idx, uint32_t gen) {
+  return ((uint64_t)gen << 8) | (uint64_t)(idx + 1u);
+}
+
+static DeckMTL4Queue *deck_mtl4_lookup_qhandle(uint64_t h) {
+  uint32_t idx = (uint32_t)(h & 0xffu);
+  uint32_t gen = (uint32_t)(h >> 8);
+  DeckMTL4Queue *q = NULL;
+  if (!idx || idx > DECK_MTL4_MAX_QUEUES || !gen) return NULL;
+  pthread_mutex_lock(&g_deck_mtl4_tbl_lock);
+  if (g_deck_mtl4_queues[idx - 1u].gen == gen)
+    q = g_deck_mtl4_queues[idx - 1u].q;
+  pthread_mutex_unlock(&g_deck_mtl4_tbl_lock);
+  return q;
+}
+
+static void deck_mtl4_stats_accum(DeckMTL4Stats *dst, const DeckMTL4Stats *src) {
+  dst->batches_submitted          += src->batches_submitted;
+  dst->batches_fallback           += src->batches_fallback;
+  dst->render_encoders            += src->render_encoders;
+  dst->compute_encoders           += src->compute_encoders;
+  dst->compute_encoders_coalesced += src->compute_encoders_coalesced;
+  dst->draw_calls                 += src->draw_calls;
+  dst->compute_dispatches         += src->compute_dispatches;
+  dst->copy_ops                   += src->copy_ops;
+  dst->intra_encoder_barriers     += src->intra_encoder_barriers;
+  dst->queue_barriers             += src->queue_barriers;
+  dst->arg_table_binds            += src->arg_table_binds;
+  dst->inline_bytes_written       += src->inline_bytes_written;
+  dst->allocator_resets           += src->allocator_resets;
+  dst->allocator_waits            += src->allocator_waits;
+  dst->residency_auto_adds        += src->residency_auto_adds;
+  dst->total_cpu_encode_ns        += src->total_cpu_encode_ns;
+  dst->total_gpu_ns               += src->total_gpu_ns;
+  dst->indirect_draws             += src->indirect_draws;
+  dst->indirect_dispatches        += src->indirect_dispatches;
+  dst->visibility_queries         += src->visibility_queries;
+  dst->msaa_resolves              += src->msaa_resolves;
+  dst->state_dedup_hits           += src->state_dedup_hits;
+  dst->segmented_handoffs         += src->segmented_handoffs;
+  if (src->last_fallback_reason) dst->last_fallback_reason = src->last_fallback_reason;
+  if (src->last_unsupported_op)  dst->last_unsupported_op  = src->last_unsupported_op;
+}
+
+static int madeira_mtl4_cfg_mode(void) {
+  char v[64];
+  if (madeira_cfg_get("mtl4-backend", v, sizeof v))
+    return deck_mtl4_parse_mode_str(v, DECK_MTL4_MODE_OFF);
+  return -1;
+}
+
+static uint32_t madeira_mtl4_ctl(struct madeira_ctl_args *a) {
+  if (!a || wmtr_enabled()) return 0;
+  switch (a->op) {
+  case DECK_MTL4_CTL_QUERY_CAPS: {
+    DeckMTL4Caps *caps = (DeckMTL4Caps *)(uintptr_t)a->ptr;
+    if (!caps || a->len < sizeof(*caps)) return 0;
+    id<MTLDevice> dev = (id<MTLDevice>)(uintptr_t)caps->device_handle;
+    deck_mtl4_query_caps(dev, madeira_mtl4_cfg_mode(), caps);
+    return 1;
+  }
+  case DECK_MTL4_CTL_QUEUE_CREATE: {
+    DeckMTL4QueueCreateReq *req = (DeckMTL4QueueCreateReq *)(uintptr_t)a->ptr;
+    if (!req || a->len < sizeof(*req) || !req->device_handle) return 0;
+    req->out_queue_handle = 0;
+    id<MTLDevice> dev = (id<MTLDevice>)(uintptr_t)req->device_handle;
+    if (dev) deck_arch_maybe_async_warmup(deck_arch_global(), dev);
+    if (!deck_mtl4_should_enable(dev, madeira_mtl4_cfg_mode())) return 0;
+    DeckMTL4Queue *q = deck_mtl4_queue_create(dev, nil, req->allocator_count, req->scratch_bytes);
+    if (!q) return 0;
+    if (req->residency_set_handle) {
+      if (@available(iOS 18.0, macOS 15.0, *)) {
+        os_unfair_lock_lock(&g_wmt_resset_lock);
+        deck_mtl4_queue_add_residency_set(q, (id)(uintptr_t)req->residency_set_handle);
+        os_unfair_lock_unlock(&g_wmt_resset_lock);
+      }
+    }
+    uint64_t handle = 0;
+    pthread_mutex_lock(&g_deck_mtl4_tbl_lock);
+    for (uint32_t i = 0; i < DECK_MTL4_MAX_QUEUES; i++) {
+      if (!g_deck_mtl4_queues[i].q) {
+        uint32_t gen = g_deck_mtl4_next_gen++;
+        if (!gen) gen = g_deck_mtl4_next_gen++;
+        g_deck_mtl4_queues[i].q = q;
+        g_deck_mtl4_queues[i].gen = gen;
+        handle = deck_mtl4_encode_qhandle(i, gen);
+        break;
+      }
+    }
+    pthread_mutex_unlock(&g_deck_mtl4_tbl_lock);
+    if (!handle) {
+      deck_mtl4_queue_destroy(q);
+      return 0;
+    }
+    req->out_queue_handle = handle;
+    return 1;
+  }
+  case DECK_MTL4_CTL_QUEUE_DESTROY: {
+    uint64_t h = a->ptr;
+    uint32_t idx = (uint32_t)(h & 0xffu);
+    uint32_t gen = (uint32_t)(h >> 8);
+    DeckMTL4Queue *q = NULL;
+    if (!idx || idx > DECK_MTL4_MAX_QUEUES || !gen) return 0;
+    /* Detach handle under table lock first to block new submits, then drain
+     * GPU work & async feedback outside the lock before retiring counters. */
+    pthread_mutex_lock(&g_deck_mtl4_tbl_lock);
+    if (g_deck_mtl4_queues[idx - 1u].gen == gen && g_deck_mtl4_queues[idx - 1u].q) {
+      q = g_deck_mtl4_queues[idx - 1u].q;
+      g_deck_mtl4_queues[idx - 1u].q = NULL;
+      g_deck_mtl4_queues[idx - 1u].gen = 0;
+    }
+    pthread_mutex_unlock(&g_deck_mtl4_tbl_lock);
+    if (!q) return 0;
+    deck_mtl4_queue_drain_feedback(q, 10000u, 2000u);
+    {
+      DeckMTL4Stats st;
+      DeckMTL4FeedbackQuery fb;
+      memset(&st, 0, sizeof st);
+      memset(&fb, 0, sizeof fb);
+      deck_mtl4_queue_get_stats(q, &st);
+      deck_mtl4_queue_get_feedback(q, &fb);
+      pthread_mutex_lock(&g_deck_mtl4_tbl_lock);
+      deck_mtl4_stats_accum(&g_deck_mtl4_retired_stats, &st);
+      g_deck_mtl4_retired_fb.batches_completed    += fb.batches_completed;
+      g_deck_mtl4_retired_fb.batches_gpu_errors   += fb.batches_gpu_errors;
+      g_deck_mtl4_retired_fb.batches_gpu_timeouts += fb.batches_gpu_timeouts;
+      g_deck_mtl4_retired_fb.batches_gpu_revoked  += fb.batches_gpu_revoked;
+      g_deck_mtl4_retired_fb.batches_gpu_timed    += fb.batches_gpu_timed;
+      g_deck_mtl4_retired_fb.batches_silent_stalls += fb.batches_silent_stalls;
+      g_deck_mtl4_retired_fb.total_gpu_ns         += fb.total_gpu_ns;
+      if (fb.faulted) {
+        g_deck_mtl4_retired_fb.faulted = 1u;
+        g_deck_mtl4_retired_fb.last_error_code = fb.last_error_code;
+        g_deck_mtl4_retired_fb.last_error_serial = fb.last_error_serial;
+      }
+      pthread_mutex_unlock(&g_deck_mtl4_tbl_lock);
+    }
+    deck_mtl4_queue_destroy(q);
+    return 1;
+  }
+  case DECK_MTL4_CTL_QUEUE_RESIDENCY: {
+    DeckMTL4ResidencyReq *req = (DeckMTL4ResidencyReq *)(uintptr_t)a->ptr;
+    if (!req || a->len < sizeof(*req) || !req->residency_set_handle) return 0;
+    DeckMTL4Queue *q = deck_mtl4_lookup_qhandle(req->queue_handle);
+    if (!q) return 0;
+    int ok = 0;
+    if (@available(iOS 18.0, macOS 15.0, *)) {
+      os_unfair_lock_lock(&g_wmt_resset_lock);
+      ok = req->remove
+        ? deck_mtl4_queue_remove_residency_set(q, (id)(uintptr_t)req->residency_set_handle)
+        : deck_mtl4_queue_add_residency_set(q, (id)(uintptr_t)req->residency_set_handle);
+      os_unfair_lock_unlock(&g_wmt_resset_lock);
+    }
+    return ok ? 1u : 0u;
+  }
+  case DECK_MTL4_CTL_EXECUTE_BATCH: {
+    DeckMTL4BatchReq *req = (DeckMTL4BatchReq *)(uintptr_t)a->ptr;
+    if (!req || a->len < sizeof(*req)) return 0;
+    DeckMTL4Queue *q = deck_mtl4_lookup_qhandle(req->queue_handle);
+    if (!q) { req->out_fallback_reason = DECK_MTL4_FB_UNAVAILABLE; return 0; }
+    return deck_mtl4_execute_batch(q, req) ? 1u : 0u;
+  }
+  case DECK_MTL4_CTL_WAIT_IDLE: {
+    DeckMTL4WaitReq *req = (DeckMTL4WaitReq *)(uintptr_t)a->ptr;
+    if (!req || a->len < sizeof(*req)) return 0;
+    DeckMTL4Queue *q = deck_mtl4_lookup_qhandle(req->queue_handle);
+    if (!q) return 0;
+    return deck_mtl4_queue_wait_serial(q, req->serial, req->timeout_ms) ? 1u : 0u;
+  }
+  case DECK_MTL4_CTL_GET_STATS: {
+    DeckMTL4StatsReq *req = (DeckMTL4StatsReq *)(uintptr_t)a->ptr;
+    if (!req || a->len < sizeof(*req) || !req->out_stats_ptr || req->out_stats_size < sizeof(DeckMTL4Stats)) return 0;
+    DeckMTL4Stats *out = (DeckMTL4Stats *)(uintptr_t)req->out_stats_ptr;
+    memset(out, 0, sizeof(*out));
+    if (req->queue_handle) {
+      DeckMTL4Queue *q = deck_mtl4_lookup_qhandle(req->queue_handle);
+      if (!q) return 0;
+      deck_mtl4_queue_get_stats(q, out);
+      return 1;
+    }
+    pthread_mutex_lock(&g_deck_mtl4_tbl_lock);
+    *out = g_deck_mtl4_retired_stats;
+    for (uint32_t i = 0; i < DECK_MTL4_MAX_QUEUES; i++) {
+      if (g_deck_mtl4_queues[i].q) {
+        DeckMTL4Stats st;
+        memset(&st, 0, sizeof st);
+        deck_mtl4_queue_get_stats(g_deck_mtl4_queues[i].q, &st);
+        deck_mtl4_stats_accum(out, &st);
+      }
+    }
+    pthread_mutex_unlock(&g_deck_mtl4_tbl_lock);
+    return 1;
+  }
+  case DECK_MTL4_CTL_SET_CONFIG: {
+    DeckMTL4ConfigReq *req = (DeckMTL4ConfigReq *)(uintptr_t)a->ptr;
+    if (!req || a->len < sizeof(*req)) return 0;
+    if (req->set_mode) deck_mtl4_set_override_mode(req->override_mode);
+    req->out_mode = (uint32_t)deck_mtl4_effective_mode(madeira_mtl4_cfg_mode());
+    return 1;
+  }
+  case DECK_MTL4_CTL_ENCODE_WMT_BATCH: {
+    DeckMTL4WmtBatchReq *req = (DeckMTL4WmtBatchReq *)(uintptr_t)a->ptr;
+    if (!req || a->len < sizeof(*req)) return 0;
+    DeckMTL4Queue *q = deck_mtl4_lookup_qhandle(req->queue_handle);
+    if (!q) { req->out_fallback_reason = DECK_MTL4_FB_UNAVAILABLE; return 0; }
+    return deck_mtl4_execute_wmt_batch(q, req) ? 1u : 0u;
+  }
+  case DECK_MTL4_CTL_FX_TEMPORAL: {
+    DeckMTL4FXQueryReq *req = (DeckMTL4FXQueryReq *)(uintptr_t)a->ptr;
+    if (!req || a->len < sizeof(*req) || req->action != 0u) return 0;
+    id<MTLDevice> dev = (id<MTLDevice>)(uintptr_t)req->device_handle;
+    return deck_mtl4_query_fx_caps(dev, req) ? 1u : 0u;
+  }
+  case DECK_MTL4_CTL_PREPARE_WMT_BATCH: {
+    DeckMTL4WmtBatchReq *req = (DeckMTL4WmtBatchReq *)(uintptr_t)a->ptr;
+    if (!req || a->len < sizeof(*req)) return 0;
+    DeckMTL4Queue *q = deck_mtl4_lookup_qhandle(req->queue_handle);
+    if (!q) { req->out_fallback_reason = DECK_MTL4_FB_UNAVAILABLE; return 0; }
+    return deck_mtl4_prepare_wmt_batch(q, req);
+  }
+  case DECK_MTL4_CTL_COMMIT_PREPARED: {
+    DeckMTL4CommitPreparedReq *req = (DeckMTL4CommitPreparedReq *)(uintptr_t)a->ptr;
+    if (!req || a->len < sizeof(*req)) return 0;
+    DeckMTL4Queue *q = deck_mtl4_lookup_qhandle(req->queue_handle);
+    if (!q) return 0;
+    return deck_mtl4_commit_prepared(q, req) ? 1u : 0u;
+  }
+  case DECK_MTL4_CTL_GET_FEEDBACK: {
+    DeckMTL4FeedbackQuery *req = (DeckMTL4FeedbackQuery *)(uintptr_t)a->ptr;
+    if (!req || a->len < sizeof(*req)) return 0;
+    uint64_t qh = req->queue_handle;
+    uint64_t ls = req->lookup_serial;
+    uint32_t dr = req->dump_ring;
+    memset(req, 0, sizeof(*req));
+    req->queue_handle = qh;
+    req->lookup_serial = ls;
+    req->dump_ring = dr;
+    if (qh) {
+      DeckMTL4Queue *q = deck_mtl4_lookup_qhandle(qh);
+      if (!q) return 0;
+      deck_mtl4_queue_get_feedback(q, req);
+      return 1;
+    }
+    pthread_mutex_lock(&g_deck_mtl4_tbl_lock);
+    req->batches_completed    = g_deck_mtl4_retired_fb.batches_completed;
+    req->batches_gpu_errors   = g_deck_mtl4_retired_fb.batches_gpu_errors;
+    req->batches_gpu_timeouts = g_deck_mtl4_retired_fb.batches_gpu_timeouts;
+    req->batches_gpu_revoked  = g_deck_mtl4_retired_fb.batches_gpu_revoked;
+    req->batches_gpu_timed    = g_deck_mtl4_retired_fb.batches_gpu_timed;
+    req->batches_silent_stalls = g_deck_mtl4_retired_fb.batches_silent_stalls;
+    req->total_gpu_ns         = g_deck_mtl4_retired_fb.total_gpu_ns;
+    if (g_deck_mtl4_retired_fb.faulted) {
+      req->faulted = 1u;
+      req->last_error_code = g_deck_mtl4_retired_fb.last_error_code;
+      req->last_error_serial = g_deck_mtl4_retired_fb.last_error_serial;
+    }
+    for (uint32_t i = 0; i < DECK_MTL4_MAX_QUEUES; i++)
+      if (g_deck_mtl4_queues[i].q) deck_mtl4_queue_get_feedback(g_deck_mtl4_queues[i].q, req);
+    pthread_mutex_unlock(&g_deck_mtl4_tbl_lock);
+    return 1;
+  }
+  case DECK_MTL4_CTL_RESET_STATS: {
+    uint64_t h = a->ptr;
+    if (h) {
+      DeckMTL4Queue *q = deck_mtl4_lookup_qhandle(h);
+      if (!q) return 0;
+      deck_mtl4_queue_reset_stats(q);
+      return 1;
+    }
+    pthread_mutex_lock(&g_deck_mtl4_tbl_lock);
+    memset(&g_deck_mtl4_retired_stats, 0, sizeof g_deck_mtl4_retired_stats);
+    memset(&g_deck_mtl4_retired_fb, 0, sizeof g_deck_mtl4_retired_fb);
+    for (uint32_t i = 0; i < DECK_MTL4_MAX_QUEUES; i++)
+      if (g_deck_mtl4_queues[i].q) deck_mtl4_queue_reset_stats(g_deck_mtl4_queues[i].q);
+    pthread_mutex_unlock(&g_deck_mtl4_tbl_lock);
+    return 1;
+  }
+  default:
+    return 0;
+  }
+}
+
+/* ---- Cross-package memory pressure notification contract (Wave 8) -------
+ * Listens for @"MadeiraMemoryPressureDidChange" (userInfo[@"level"] = 0..3)
+ * with strictly static linkage (zero new exported symbols). */
+static _Atomic uint32_t g_ext_pressure_tier = 0;
+static _Atomic uint64_t g_ext_pressure_gen = 0;
+static _Atomic int g_ext_flush_inflight = 0;
+static id g_ext_pressure_observer = nil;
+
+static void deck_ext_pressure_reset(void) {
+  atomic_store_explicit(&g_ext_pressure_tier, 0u, memory_order_release);
+  atomic_fetch_add_explicit(&g_ext_pressure_gen, 1ull, memory_order_release);
+}
+
+static void deck_ext_pressure_install_observer(void) {
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    if (wmtr_enabled()) return;
+    @autoreleasepool {
+      id obs = [[NSNotificationCenter defaultCenter]
+          addObserverForName:@"MadeiraMemoryPressureDidChange"
+                      object:nil
+                       queue:nil
+                  usingBlock:^(NSNotification *note) {
+                    id obj = note.userInfo[@"level"];
+                    int raw = (obj && [obj respondsToSelector:@selector(intValue)]) ? [obj intValue] : 0;
+                    if (raw < 0) raw = 0;
+                    if (raw > 3) raw = 3;
+                    uint32_t tier = (uint32_t)raw;
+                    atomic_store_explicit(&g_ext_pressure_tier, tier, memory_order_release);
+                    atomic_fetch_add_explicit(&g_ext_pressure_gen, 1ull, memory_order_release);
+                    if (tier >= 2u) {
+                      int expected = 0;
+                      if (atomic_compare_exchange_strong_explicit(
+                              &g_ext_flush_inflight, &expected, 1,
+                              memory_order_acq_rel, memory_order_relaxed)) {
+                        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                          @autoreleasepool {
+                            uint64_t chunks = 0;
+                            deck_arch_ctl_op41(&chunks);
+                          }
+                          atomic_store_explicit(&g_ext_flush_inflight, 0, memory_order_release);
+                        });
+                      }
+                    }
+                  }];
+      g_ext_pressure_observer = [obs retain];
+    }
+  });
 }
 
 static NTSTATUS _madeira_ctl(void *args) {
@@ -7352,11 +10907,71 @@ static NTSTATUS _madeira_ctl(void *args) {
     a->ret = 1;
     break;
   }
+#if TARGET_OS_IOS
+  case DeckHDRControl: {
+    if (!a->ptr || wmtr_enabled() || a->len > DeckHDRPQWithMetadata) break;
+    CAMetalLayer *layer = (CAMetalLayer *)(uintptr_t)a->ptr;
+    DeckHDR10 metadata;
+    memcpy(&metadata, a->name, sizeof(metadata));
+    execute_on_main(^{
+      if (a->len == DeckHDRQuery) a->ret = deck_hdr_supported(layer);
+      else a->ret = deck_apply_hdr(layer, a->len != DeckHDRStandard,
+                                  a->len == DeckHDRPQWithMetadata ? &metadata : NULL);
+    });
+    break;
+  }
+#endif
+  case 30: {  /* madeira-bcd: present-fx (tools/patch-winemetal-present-fx.py): ptr = five uint32: winemetal enlarges the picture itself
+               * (1/0), the upscaling mode (0 none, 1 a factor, 2 to the screen), the factor times 1000, the screen's long
+               * and short side in pixels */
+    uint32_t *o = (uint32_t *)(uintptr_t)a->ptr;
+    int on;
+    if (!o || a->len < 5 * sizeof(uint32_t) || wmtr_enabled()) break;
+    on = madeira_fgl_mode() && !wmtr_enabled() && !atomic_load_explicit(&g_pfx_broken, memory_order_relaxed);   /* madeira-bcd: postfx */
+    if (on) madeira_pfx_up_init();
+    o[0] = on ? 1u : 0u;
+    o[1] = on && atomic_load_explicit(&g_pfx_up_mode, memory_order_relaxed) > 0 ? (uint32_t)atomic_load_explicit(&g_pfx_up_mode, memory_order_relaxed) : 0u;
+    o[2] = (uint32_t)atomic_load_explicit(&g_pfx_up_milli, memory_order_relaxed);
+    o[3] = (uint32_t)atomic_load_explicit(&g_pfx_screen_long, memory_order_relaxed);
+    o[4] = (uint32_t)atomic_load_explicit(&g_pfx_screen_short, memory_order_relaxed);
+    a->ret = 1;
+    break;
+  }
+  case 31:    /* madeira-bcd frames made (tools/patch-winemetal-frames-made.py): the calling thread's next present is a frame made by frame
+               * generation, counted apart from the game's (no pointer, no length) */
+    t_madeira_made_next = 1;
+    a->ret = 1;
+    break;
   case 6:     /* ml1136: requested fence-chain mode (0 = none) */
     a->ret = (uint32_t)g_madeira_fence_req;
     break;
   case 11:    /* pipeline archive directory (pso-archive); ptr = a unix path */
     if (a->ptr && !wmtr_enabled()) a->ret = madeira_arch_name((const char *)(uintptr_t)a->ptr);
+    break;
+  case 40:    /* phys_footprint (MiB -> ptr) and memory pressure tier 0..3 (-> len) */
+    if (!wmtr_enabled()) {
+      deck_ext_pressure_install_observer();
+      uint32_t ok = deck_arch_ctl_op40(&a->ptr, &a->len);
+      uint32_t ext = atomic_load_explicit(&g_ext_pressure_tier, memory_order_acquire);
+      if (ext > 3u) ext = 3u;
+      if (ext > a->len) {
+        a->len = (uint64_t)ext;
+        ok = 1u;
+      }
+      a->ret = ok;
+    }
+    break;
+  case 41:    /* explicit archive chunk flush + malloc_zone_pressure_relief */
+    if (!wmtr_enabled()) a->ret = deck_arch_ctl_op41(&a->len);
+    break;
+  case 42:    /* auto-init persistent pipeline archive for DXMT (ptr=0,len=0 or explicit dir) */
+    if (!wmtr_enabled()) {
+      deck_ext_pressure_install_observer();
+      a->ret = deck_arch_ctl_op42(a->ptr, a->name);
+    }
+    break;
+  case 43:    /* archive runtime status & stats */
+    if (!wmtr_enabled()) a->ret = deck_arch_ctl_op43(a->ptr, &a->len, a->name, sizeof a->name);
     break;
   case 10: {  /* madeira-bcd: pipeline cache warm-up (tools/patch-winemetal-pso-warm.py); len = kind
                * (0 render, 1 render + vertex descriptor, 2 compute), ptr = { device, info, vd } */
@@ -7375,9 +10990,9 @@ static NTSTATUS _madeira_ctl(void *args) {
   case 7: {   /* ml2000: memory headroom for DXMT's automatic mip clamp.
                * len = os_proc_available_memory() bytes (lowered to the memory
                * cap, see madeira_ram_cap), ptr = phys_footprint
-               * bytes (0 when task_info fails), ret = 1. ret stays 0 when the
-               * limit is unknown (0 from os_proc_available_memory) and in
-               * remote mode, where textures live on the other machine. No
+               * bytes (0 when task_info fails), ret = 1 for a known metric.
+               * ret stays 0 before the first usable sample and in remote mode,
+               * where textures live on the other machine. No
                * pointer is read or written, which is why the wow64 entry may
                * forward this op unchanged. */
     task_vm_info_data_t vmi; mach_msg_type_number_t cnt = TASK_VM_INFO_COUNT;
@@ -7386,7 +11001,13 @@ static NTSTATUS _madeira_ctl(void *args) {
     foot = task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vmi, &cnt) == KERN_SUCCESS
                ? (uint64_t)vmi.phys_footprint : 0;
     avail = madeira_avail_memory(foot);
-    if (!avail) break;
+    /* BCD (2026-12-15): zero headroom after a valid local reading is pressure.
+     * Keep it distinct from an unavailable metric so auto clamp can recover. */
+    static atomic_bool headroom_measured;
+    if (avail)
+      atomic_store_explicit(&headroom_measured, true, memory_order_relaxed);
+    else if (!foot || !atomic_load_explicit(&headroom_measured, memory_order_relaxed))
+      break;
     a->len = avail;
     a->ptr = foot;
     a->ret = 1;
@@ -7467,6 +11088,11 @@ static NTSTATUS _madeira_ctl(void *args) {
     if (!a->ptr || a->len < sizeof(struct madeira_rp_store_req) || wmtr_enabled()) break;
     a->ret = madeira_rp_store((const struct madeira_rp_store_req *)(uintptr_t)a->ptr);
     break;
+  case 50: case 51: case 52: case 53: case 54:
+  case 55: case 56: case 57: case 58: case 59:
+  case 60: case 61: case 62: case 63:
+    a->ret = madeira_mtl4_ctl(a);
+    break;
   default: break;
   }
   return STATUS_SUCCESS;
@@ -7479,6 +11105,32 @@ static NTSTATUS _madeira_ctl(void *args) {
 static NTSTATUS _madeira_ctl_wow64(void *args) {
   struct madeira_ctl_args *a = args;
   if (a && a->op == 7) return _madeira_ctl(args);
+#if TARGET_OS_IOS
+  /* The layer handle is always 64 bit. No guest pointer is embedded. */
+  if (a && a->op == DeckHDRControl) return _madeira_ctl(args);
+#endif
+  if (a && a->op == 31) return _madeira_ctl(args);   /* madeira-bcd frames made: no pointer in it */
+  if (a && (a->op == 40 || a->op == 41)) return _madeira_ctl(args);
+  if (a && a->op == 42 && !a->ptr) return _madeira_ctl(args);
+  if (a && a->op == 43) {
+    if (!a->ptr) return _madeira_ctl(args);
+    struct madeira_ctl_args host = *a;
+    host.ptr = (uint64_t)(uintptr_t)UInt32ToPtr((uint32_t)a->ptr);
+    NTSTATUS status = _madeira_ctl(&host);
+    a->ret = host.ret;
+    a->len = host.len;
+    memcpy(a->name, host.name, sizeof a->name);
+    return status;
+  }
+  /* Allow 32-bit DXMT callers to query GPU command-buffer timestamps without
+   * gating on MADEIRA_FRAME_STATS; op 3 converts the 32-bit guest struct pointer. */
+  if (a && a->op == 3) {
+    struct madeira_ctl_args host = *a;
+    host.ptr = (uint64_t)(uintptr_t)UInt32ToPtr((uint32_t)a->ptr);
+    NTSTATUS status = _madeira_ctl(&host);
+    a->ret = host.ret;
+    return status;
+  }
   return STATUS_NOT_IMPLEMENTED;
 }
 
@@ -7526,6 +11178,12 @@ _MTLDevice_newResidencySet(void *obj) {
   return STATUS_SUCCESS;
 }
 
+/* madeira-bcd: residency-set lock (build 1022; Ghost of Tsushima HZP968: AGXMetalG19P+0x4b0 SEGV inside
+ * _MTLResidencySet_commit): MTLResidencySet mutations are not thread-safe. Serialize
+ * addAllocation / removeAllocation / commit / addResidencySet with a strict leaf lock
+ * (wmt_stale_check stays outside so it never nests with g_wmt_freed_lock). */
+static os_unfair_lock g_wmt_resset_lock = OS_UNFAIR_LOCK_INIT;
+
 static NTSTATUS
 _MTLResidencySet_addAllocation(void *obj) {
   struct unixcall_generic_obj_obj_noret *params = obj;
@@ -7534,9 +11192,12 @@ _MTLResidencySet_addAllocation(void *obj) {
     wmtr_call(RM_OP_RESIDENCY_ADD, &a, sizeof a, 0, 0, 0);
     return STATUS_SUCCESS;
   }
-  if (@available(iOS 18.0, macOS 15.0, *))
+  if (@available(iOS 18.0, macOS 15.0, *)) {
     wmt_stale_check(params->arg, "residency add");   /* ml1156 */
+    os_unfair_lock_lock(&g_wmt_resset_lock);
     [(id<MTLResidencySet>)params->handle addAllocation:(id<MTLAllocation>)params->arg];
+    os_unfair_lock_unlock(&g_wmt_resset_lock);
+  }
   return STATUS_SUCCESS;
 }
 
@@ -7547,8 +11208,11 @@ static NTSTATUS
 _MTLResidencySet_removeAllocation(void *obj) {
   struct unixcall_generic_obj_obj_noret *params = obj;
   if (wmtr_enabled()) return STATUS_SUCCESS;   /* the remote host owns its own set */
-  if (@available(iOS 18.0, macOS 15.0, *))
+  if (@available(iOS 18.0, macOS 15.0, *)) {
+    os_unfair_lock_lock(&g_wmt_resset_lock);
     [(id<MTLResidencySet>)params->handle removeAllocation:(id<MTLAllocation>)params->arg];
+    os_unfair_lock_unlock(&g_wmt_resset_lock);
+  }
   return STATUS_SUCCESS;
 }
 
@@ -7577,7 +11241,14 @@ _MTLDevice_newPlacementHeap(void *obj) {
     hd.type = MTLHeapTypePlacement;
     hd.size = params->size;
     hd.storageMode = ((params->options & 0x30) == WMTResourceStorageModePrivate) ? MTLStorageModePrivate : MTLStorageModeShared;
-    hd.hazardTrackingMode = MTLHazardTrackingModeTracked;
+    { /* madeira-bcd: heap-untracked (tools/patch-winemetal-heap-untracked.py) */
+      static int untracked = -1, said;
+      if (untracked < 0) untracked = madeira_cfg_int("heap-untracked", 0) > 0;
+      hd.hazardTrackingMode = untracked ? MTLHazardTrackingModeUntracked : MTLHazardTrackingModeTracked;
+      if (untracked && said++ < 3)
+        fprintf(stderr, "[heap-untracked] madeira-bcd placement heap %llu MB: hazard tracking OFF (madeira.cfg heap-untracked = 1; "
+                        "the D3D12 runtime's encoder fences order its work)\n", (unsigned long long)(params->size >> 20));
+    }
     params->ret = (obj_handle_t)[(id<MTLDevice>)params->device newHeapWithDescriptor:hd];
     [hd release];
   }
@@ -7643,8 +11314,10 @@ _MTLResidencySet_commit(void *obj) {
     return STATUS_SUCCESS;
   }
   if (@available(iOS 18.0, macOS 15.0, *)) {
+    os_unfair_lock_lock(&g_wmt_resset_lock);
     [(id<MTLResidencySet>)params->handle commit];
     [(id<MTLResidencySet>)params->handle requestResidency];
+    os_unfair_lock_unlock(&g_wmt_resset_lock);
   }
   return STATUS_SUCCESS;
 }
@@ -7657,8 +11330,11 @@ _MTLCommandQueue_addResidencySet(void *obj) {
     wmtr_call(RM_OP_QUEUE_ADD_RESIDENCY, &a, sizeof a, 0, 0, 0);
     return STATUS_SUCCESS;
   }
-  if (@available(iOS 18.0, macOS 15.0, *))
+  if (@available(iOS 18.0, macOS 15.0, *)) {
+    os_unfair_lock_lock(&g_wmt_resset_lock);
     [(id<MTLCommandQueue>)params->handle addResidencySet:(id<MTLResidencySet>)params->arg];
+    os_unfair_lock_unlock(&g_wmt_resset_lock);
+  }
   return STATUS_SUCCESS;
 }
 

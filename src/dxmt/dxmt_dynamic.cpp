@@ -1,4 +1,5 @@
 #include "dxmt_dynamic.hpp"
+#include "dxmt_opt_policy.hpp"
 #include "dxmt_texture.hpp"
 #include "dxmt_mem_census.hpp"
 #include "util_env.hpp"
@@ -6,8 +7,25 @@
 #include <algorithm>
 #include <cstdlib>
 #include <string>
+#include <vector>
 
 namespace dxmt {
+
+namespace {
+std::atomic<uint8_t> g_dyn_buf_pressure_tier{0};
+dxmt::mutex g_dyn_buf_registry_mutex;
+std::vector<DynamicBuffer *> g_dyn_buf_registry;
+} // namespace
+
+void
+DynamicBuffer::setPressureTier(opt::MemoryPressureTier pressure) {
+  g_dyn_buf_pressure_tier.store(static_cast<uint8_t>(pressure), std::memory_order_relaxed);
+}
+
+opt::MemoryPressureTier
+DynamicBuffer::currentPressureTier() {
+  return opt::ClampMemoryPressureTier(g_dyn_buf_pressure_tier.load(std::memory_order_relaxed));
+}
 
 /* DXMT_DYN_KEEP = <entries>, default unset/0 = off.
  *
@@ -57,6 +75,84 @@ DynamicBuffer::DynamicBuffer(Buffer *buffer, Flags<BufferAllocationFlag> flags) 
   census_id_ = g_dyn_next_id.fetch_add(1, std::memory_order_relaxed);
   if (census_id_ < DYN_CENSUS_SLOTS)
     g_dyn_stats[census_id_].length.store(buffer ? buffer->length() : 0, std::memory_order_relaxed);
+  std::lock_guard<dxmt::mutex> reg_lock(g_dyn_buf_registry_mutex);
+  g_dyn_buf_registry.push_back(this);
+}
+
+DynamicBuffer::~DynamicBuffer() {
+  std::lock_guard<dxmt::mutex> reg_lock(g_dyn_buf_registry_mutex);
+  auto it = std::find(g_dyn_buf_registry.begin(), g_dyn_buf_registry.end(), this);
+  if (it != g_dyn_buf_registry.end()) {
+    *it = g_dyn_buf_registry.back();
+    g_dyn_buf_registry.pop_back();
+  }
+}
+
+size_t
+DynamicBuffer::trimLocked(
+    uint64_t coherent_seq_id, opt::MemoryPressureTier pressure, std::vector<Rc<BufferAllocation>> &out
+) {
+  const bool stats = census_id_ < DYN_CENSUS_SLOTS;
+  const uint32_t keep_override = (pressure == opt::MemoryPressureTier::Normal)
+                                     ? dynKeepFor(buffer ? buffer->length() : 0)
+                                     : 0u;
+  const size_t keep_reserve =
+      keep_override ? size_t(keep_override) : opt::DynamicBufferTrimKeepForPressure(pressure);
+  /* O(dropped) safe trim: fifo is ordered by non-decreasing will_free_at, so
+   * surplus eligible entries beyond keep_reserve can be counted and moved out
+   * without an O(N) walk, and released after unlocking mutex_ (and registry). */
+  const size_t drop_count = opt::ComputeDynamicTrimCount(
+      fifo.size(), keep_reserve, [&](size_t idx) { return fifo[idx].will_free_at; }, coherent_seq_id
+  );
+  if (drop_count > 0) {
+    out.reserve(out.size() + drop_count);
+    uint64_t freed = 0;
+    for (size_t i = 0; i < drop_count; ++i) {
+      QueueEntry &f = fifo.front();
+      freed += f.allocation.ptr() ? f.allocation->census_bytes_ : 0;
+      out.push_back(std::move(f.allocation));
+      fifo.pop_front();
+    }
+    trimmed_last_ = true;
+    g_trim_total_n.fetch_add(drop_count, std::memory_order_relaxed);
+    g_trim_total_bytes.fetch_add(freed, std::memory_order_relaxed);
+    if (stats) {
+      DynStat &st = g_dyn_stats[census_id_];
+      st.trimmed_n.fetch_add(drop_count, std::memory_order_relaxed);
+      st.trimmed_bytes.fetch_add(freed, std::memory_order_relaxed);
+      st.depth.store(fifo.size(), std::memory_order_relaxed);
+    }
+  }
+  return drop_count;
+}
+
+size_t
+DynamicBuffer::trim(uint64_t coherent_seq_id, opt::MemoryPressureTier pressure) {
+  std::vector<Rc<BufferAllocation>> trimmed_release;
+  size_t dropped = 0;
+  {
+    std::lock_guard<dxmt::mutex> lock(mutex_);
+    dropped = trimLocked(coherent_seq_id, pressure, trimmed_release);
+  }
+  // Release trimmed BufferAllocations (and underlying MTLBuffers) outside mutex_.
+  trimmed_release.clear();
+  return dropped;
+}
+
+size_t
+DynamicBuffer::trimAll(uint64_t coherent_seq_id, opt::MemoryPressureTier pressure) {
+  std::vector<Rc<BufferAllocation>> trimmed_release;
+  size_t total_dropped = 0;
+  {
+    std::lock_guard<dxmt::mutex> reg_lock(g_dyn_buf_registry_mutex);
+    for (DynamicBuffer *buf : g_dyn_buf_registry) {
+      std::lock_guard<dxmt::mutex> lock(buf->mutex_);
+      total_dropped += buf->trimLocked(coherent_seq_id, pressure, trimmed_release);
+    }
+  }
+  // Release BufferAllocations outside both registry and instance locks.
+  trimmed_release.clear();
+  return total_dropped;
 }
 
 void
@@ -74,75 +170,50 @@ DynamicBuffer::decRef() {
 
 Rc<BufferAllocation>
 DynamicBuffer::allocate(uint64_t coherent_seq_id, bool *out_minted_fresh) {
-  std::lock_guard<dxmt::mutex> lock(mutex_);
-  /* ml685 TRIM REGRET: did we release something and then immediately have to
-   * allocate again? That -- not the raw churn count -- is what says the 64-entry
-   * reserve is too tight. Cleared every call, set only by an actual trim. */
-  const bool was_trimmed = trimmed_last_;
-  trimmed_last_ = false;
+  std::vector<Rc<BufferAllocation>> trimmed_release;
   Rc<BufferAllocation> ret;
-  for (;;) {
-    if (fifo.empty()) {
-      break;
-    }
-    auto entry = fifo.front();
-    if (entry.will_free_at > coherent_seq_id) {
-      break;
-    }
-    ret = std::move(entry.allocation);
-    fifo.pop_front();
-    break;
-  }
-  /* ml681: walk the retained set while we already hold the lock. eligible vs
-   * ineligible is the discriminator; min/max will_free_at shows whether the
-   * tail is fenced by one burst or spread across many sequences. */
-  /* ml685 DESIGN BUG, found by accident: this whole block -- INCLUDING THE TRIM
-   * -- used to sit behind `census_id_ < DYN_CENSUS_SLOTS`. Allocator behaviour
-   * was therefore decided by whether an object happened to fit in a DIAGNOSTIC
-   * table. With the table at 512 the trim only ever saw tiny constant buffers,
-   * freed nothing, and I read that as "nothing to free". Raising the table to
-   * 8192 for observability silently switched the trim on for the instances that
-   * held ~1GB, which is the entire reason memory dropped.
-   *
-   * The walk and the trim now run for EVERY instance; only the statistics are
-   * gated. Behaviour must never depend on diagnostic capacity. */
-  if (const uint32_t keep = dynKeepFor(buffer ? buffer->length() : 0)) {
-    /* DXMT_DYN_KEEP: fifo is in non-decreasing will_free_at order, so
-     * dropping from the front while the front is GPU-complete never touches a fenced
-     * entry; O(dropped), no walk. */
-    uint64_t freed = 0, freed_n = 0;
-    while (fifo.size() > keep && fifo.front().will_free_at <= coherent_seq_id) {
-      const QueueEntry &f = fifo.front();
-      freed += f.allocation.ptr() ? f.allocation->census_bytes_ : 0;
-      freed_n++;
-      fifo.pop_front();
-    }
-    if (freed_n) {
-      trimmed_last_ = true;
-      g_trim_total_n.fetch_add(freed_n, std::memory_order_relaxed);
-      g_trim_total_bytes.fetch_add(freed, std::memory_order_relaxed);
-    }
-    if (census_id_ < DYN_CENSUS_SLOTS)
-      g_dyn_stats[census_id_].depth.store(fifo.size(), std::memory_order_relaxed);
-  } else
+  bool was_trimmed = false;
+  uint64_t fifo_depth_after = 0;
   {
-    const bool stats = census_id_ < DYN_CENSUS_SLOTS;
-    uint64_t en = 0, eb = 0, in_n = 0, in_b = 0, lo = ~0ull, hi = 0, dup = 0;
-    const void *prev_seen[8] = {nullptr};
-    unsigned pi = 0;
-    for (const auto &e : fifo) {
-      uint64_t bytes = e.allocation.ptr() ? e.allocation->census_bytes_ : 0;
-      if (e.will_free_at <= coherent_seq_id) { en++; eb += bytes; }
-      else                                   { in_n++; in_b += bytes; }
-      if (e.will_free_at < lo) lo = e.will_free_at;
-      if (e.will_free_at > hi) hi = e.will_free_at;
-      for (unsigned k = 0; k < 8; k++)
-        if (prev_seen[k] && prev_seen[k] == (const void *)e.allocation.ptr()) { dup++; break; }
-      prev_seen[pi++ & 7] = (const void *)e.allocation.ptr();
+    std::lock_guard<dxmt::mutex> lock(mutex_);
+    /* ml685 TRIM REGRET: did we release something and then immediately have to
+     * allocate again? That -- not the raw churn count -- is what says the 64-entry
+     * reserve is too tight. Cleared every call, set only by an actual trim. */
+    was_trimmed = trimmed_last_;
+    trimmed_last_ = false;
+    for (;;) {
+      if (fifo.empty()) {
+        break;
+      }
+      auto &entry = fifo.front();
+      if (entry.will_free_at > coherent_seq_id) {
+        break;
+      }
+      ret = std::move(entry.allocation);
+      fifo.pop_front();
+      break;
     }
-    if (stats) {
+    const bool stats = census_id_ < DYN_CENSUS_SLOTS;
+    const uint32_t keep_override = dynKeepFor(buffer ? buffer->length() : 0);
+    static const bool full_census_walk = [] {
+      const std::string v = env::getEnvVar("DXMT_DYN_CENSUS_FULL");
+      return v == "1" || v == "true" || v == "on";
+    }();
+    if (full_census_walk && !keep_override && stats) {
+      uint64_t en = 0, eb = 0, in_n = 0, in_b = 0, lo = ~0ull, hi = 0, dup = 0;
+      const void *prev_seen[8] = {nullptr};
+      unsigned pi = 0;
+      for (const auto &e : fifo) {
+        uint64_t bytes = e.allocation.ptr() ? e.allocation->census_bytes_ : 0;
+        if (e.will_free_at <= coherent_seq_id) { en++; eb += bytes; }
+        else                                   { in_n++; in_b += bytes; }
+        if (e.will_free_at < lo) lo = e.will_free_at;
+        if (e.will_free_at > hi) hi = e.will_free_at;
+        for (unsigned k = 0; k < 8; k++)
+          if (prev_seen[k] && prev_seen[k] == (const void *)e.allocation.ptr()) { dup++; break; }
+        prev_seen[pi++ & 7] = (const void *)e.allocation.ptr();
+      }
       DynStat &st = g_dyn_stats[census_id_];
-      st.depth.store(fifo.size(), std::memory_order_relaxed);
       st.eligible_n.store(en, std::memory_order_relaxed);
       st.eligible_bytes.store(eb, std::memory_order_relaxed);
       st.inelig_n.store(in_n, std::memory_order_relaxed);
@@ -152,37 +223,13 @@ DynamicBuffer::allocate(uint64_t coherent_seq_id, bool *out_minted_fresh) {
       if (dup) st.dup_ptrs.fetch_add(dup, std::memory_order_relaxed);
     }
 
-    /* ml681 SAFE TRIM. Release only entries the GPU has demonstrably finished
-     * with (will_free_at <= coherent_seq_id), and only the surplus beyond a
-     * working reserve. Entries are pushed in non-decreasing will_free_at order,
-     * so the eligible ones are exactly the front run -- stopping at the first
-     * ineligible entry is what makes this safe.
-     *
-     * A blanket depth cap would be a use-after-free: an entry whose
-     * will_free_at still exceeds coherent_seq_id can be in GPU use right now. */
-    enum { DYN_KEEP_ELIGIBLE = 64 };
-    if (en > DYN_KEEP_ELIGIBLE) {
-      uint64_t drop = en - DYN_KEEP_ELIGIBLE, freed = 0, freed_n = 0;
-      while (drop && !fifo.empty()) {
-        const QueueEntry &f = fifo.front();
-        if (f.will_free_at > coherent_seq_id) break;   /* never touch fenced */
-        freed += f.allocation.ptr() ? f.allocation->census_bytes_ : 0;
-        freed_n++;
-        fifo.pop_front();
-        drop--;
-      }
-      if (freed_n) {
-        trimmed_last_ = true;                  /* ml685: for trim-regret */
-        g_trim_total_n.fetch_add(freed_n, std::memory_order_relaxed);
-        g_trim_total_bytes.fetch_add(freed, std::memory_order_relaxed);
-        if (stats) {
-          DynStat &st = g_dyn_stats[census_id_];
-          st.trimmed_n.fetch_add(freed_n, std::memory_order_relaxed);
-          st.trimmed_bytes.fetch_add(freed, std::memory_order_relaxed);
-        }
-      }
-    }
+    trimLocked(coherent_seq_id, currentPressureTier(), trimmed_release);
+    fifo_depth_after = fifo.size();
+    if (stats)
+      g_dyn_stats[census_id_].depth.store(fifo_depth_after, std::memory_order_relaxed);
   }
+  // Release trimmed BufferAllocations (and underlying MTLBuffers) outside mutex_.
+  trimmed_release.clear();
 
   /* ml684: report on SEQUENCE ADVANCEMENT, not only on memory high-water marks.
    * Every prior census fired on a rising HWM, so once the footprint plateaued
@@ -199,9 +246,9 @@ DynamicBuffer::allocate(uint64_t coherent_seq_id, bool *out_minted_fresh) {
 
   /* ml680 */
   g_mem_census.dyn_seq_coherent.store(coherent_seq_id, std::memory_order_relaxed);
-  g_mem_census.dyn_fifo_depth.store(fifo.size(), std::memory_order_relaxed);
+  g_mem_census.dyn_fifo_depth.store(fifo_depth_after, std::memory_order_relaxed);
   {
-    uint64_t d = fifo.size(), mx = g_mem_census.dyn_fifo_depth_max.load(std::memory_order_relaxed);
+    uint64_t d = fifo_depth_after, mx = g_mem_census.dyn_fifo_depth_max.load(std::memory_order_relaxed);
     while (d > mx && !g_mem_census.dyn_fifo_depth_max.compare_exchange_weak(mx, d, std::memory_order_relaxed)) {}
     uint64_t cur = g_mem_census.dyn_seq_current.load(std::memory_order_relaxed);
     if (cur > coherent_seq_id) {
@@ -262,10 +309,38 @@ DynamicBuffer::nextSuballocation() {
   return 0;
 }
 
+namespace {
+std::atomic<uint8_t> g_dyn_pressure_tier{0};
+dxmt::mutex g_dyn_ltex_registry_mutex;
+std::vector<DynamicLinearTexture *> g_dyn_ltex_registry;
+} // namespace
+
+void
+DynamicLinearTexture::setPressureTier(opt::MemoryPressureTier pressure) {
+  g_dyn_pressure_tier.store(static_cast<uint8_t>(pressure), std::memory_order_relaxed);
+}
+
+opt::MemoryPressureTier
+DynamicLinearTexture::currentPressureTier() {
+  return opt::ClampMemoryPressureTier(g_dyn_pressure_tier.load(std::memory_order_relaxed));
+}
+
 DynamicLinearTexture::DynamicLinearTexture(Texture *texture, Flags<TextureAllocationFlag> flags) :
     texture(texture),
     flags_(flags),
-    name_(texture->current()) {}
+    name_(texture->current()) {
+  std::lock_guard<dxmt::mutex> reg_lock(g_dyn_ltex_registry_mutex);
+  g_dyn_ltex_registry.push_back(this);
+}
+
+DynamicLinearTexture::~DynamicLinearTexture() {
+  std::lock_guard<dxmt::mutex> reg_lock(g_dyn_ltex_registry_mutex);
+  auto it = std::find(g_dyn_ltex_registry.begin(), g_dyn_ltex_registry.end(), this);
+  if (it != g_dyn_ltex_registry.end()) {
+    *it = g_dyn_ltex_registry.back();
+    g_dyn_ltex_registry.pop_back();
+  }
+}
 
 void
 DynamicLinearTexture::incRef() {
@@ -278,22 +353,73 @@ DynamicLinearTexture::decRef() {
     delete this;
 };
 
+size_t
+DynamicLinearTexture::trimLocked(
+    uint64_t coherent_seq_id, opt::MemoryPressureTier pressure, std::vector<Rc<TextureAllocation>> &out
+) {
+  const size_t keep_reserve = opt::DynamicLinearTexHighWater(pressure);
+  const size_t drop_count = opt::ComputeDynamicTrimCount(
+      fifo.size(), keep_reserve, [&](size_t idx) { return fifo[idx].will_free_at; }, coherent_seq_id
+  );
+  if (drop_count > 0) {
+    out.reserve(out.size() + drop_count);
+    for (size_t i = 0; i < drop_count; ++i) {
+      out.push_back(std::move(fifo.front().allocation));
+      fifo.pop_front();
+    }
+  }
+  return drop_count;
+}
+
+size_t
+DynamicLinearTexture::trim(uint64_t coherent_seq_id, opt::MemoryPressureTier pressure) {
+  std::vector<Rc<TextureAllocation>> trimmed_release;
+  size_t dropped = 0;
+  {
+    std::lock_guard<dxmt::mutex> lock(mutex_);
+    dropped = trimLocked(coherent_seq_id, pressure, trimmed_release);
+  }
+  trimmed_release.clear();
+  return dropped;
+}
+
+size_t
+DynamicLinearTexture::trimAll(uint64_t coherent_seq_id, opt::MemoryPressureTier pressure) {
+  std::vector<Rc<TextureAllocation>> trimmed_release;
+  size_t total_dropped = 0;
+  {
+    std::lock_guard<dxmt::mutex> reg_lock(g_dyn_ltex_registry_mutex);
+    for (DynamicLinearTexture *tex : g_dyn_ltex_registry) {
+      std::lock_guard<dxmt::mutex> lock(tex->mutex_);
+      total_dropped += tex->trimLocked(coherent_seq_id, pressure, trimmed_release);
+    }
+  }
+  // Release TextureAllocations outside both registry and instance locks.
+  trimmed_release.clear();
+  return total_dropped;
+}
+
 Rc<TextureAllocation>
 DynamicLinearTexture::allocate(uint64_t coherent_seq_id) {
-  std::lock_guard<dxmt::mutex> lock(mutex_);
+  std::vector<Rc<TextureAllocation>> trimmed_release;
   Rc<TextureAllocation> ret;
-  for (;;) {
-    if (fifo.empty()) {
+  {
+    std::lock_guard<dxmt::mutex> lock(mutex_);
+    for (;;) {
+      if (fifo.empty()) {
+        break;
+      }
+      auto &entry = fifo.front();
+      if (entry.will_free_at > coherent_seq_id) {
+        break;
+      }
+      ret = std::move(entry.allocation);
+      fifo.pop_front();
       break;
     }
-    auto entry = fifo.front();
-    if (entry.will_free_at > coherent_seq_id) {
-      break;
-    }
-    ret = std::move(entry.allocation);
-    fifo.pop_front();
-    break;
+    trimLocked(coherent_seq_id, currentPressureTier(), trimmed_release);
   }
+  trimmed_release.clear();
   if (!ret.ptr())
     ret = texture->allocate(flags_);
   return ret;

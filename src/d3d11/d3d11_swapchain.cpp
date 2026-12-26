@@ -1,4 +1,5 @@
 #include "d3d11_swapchain.hpp"
+#include "madeira_graphics_entry.h"
 #include "com/com_guid.hpp"
 #include "config/config.hpp"
 #include "d3d11_private.h"
@@ -13,6 +14,8 @@
 #include "log/log.hpp"
 #include "d3d11_resource.hpp"
 #include "d3d11_device.hpp"
+#include "d3d11_lsfg.hpp"   /* madeira-bcd: lsfg (tools/patch-dxmt-lsfg.py) */
+#include <optional>
 #include "util_cpu_fence.hpp"
 #include "util_env.hpp"
 #include "util_string.hpp"
@@ -22,6 +25,7 @@
 #include "wsi_window.hpp"
 #include "dxmt_info.hpp"
 #include "dxmt_presenter.hpp"
+#include "../../../iDeckMedia/DeckHDRBridge.h"
 #include <atomic>
 #include <cfloat>
 #include <format>
@@ -114,7 +118,7 @@ public:
 };
 
 template <bool EnableMetalFX>
-class MTLD3D11SwapChain final : public MTLDXGISubObject<IDXGISwapChain4, MTLD3D11Device> {
+class MTLD3D11SwapChain : public MTLDXGISubObject<IDXGISwapChain4, MTLD3D11Device> {
 public:
   MTLD3D11SwapChain(
       IDXGIFactory1 *pFactory, MTLD3D11Device *pDevice, IMTLDXGIDevice *pDXGIDevice,
@@ -208,6 +212,8 @@ public:
 
   ~MTLD3D11SwapChain() {
     device_context_->WaitUntilGPUIdle();
+    if (colorspace_ == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)
+      deck_hdr_control(layer_weak_.handle, DeckHDRStandard, nullptr);
     WMT::ReleaseMetalView(native_view_);
     native_view_ = {};
     CloseHandle(present_semaphore_);
@@ -246,7 +252,7 @@ public:
 
   HRESULT
   STDMETHODCALLTYPE
-  Present(UINT sync_interval, UINT flags) final {
+  Present(UINT sync_interval, UINT flags) override {
     return Present1(sync_interval, flags, nullptr);
   };
 
@@ -477,14 +483,22 @@ public:
   HRESULT
   STDMETHODCALLTYPE
   ResizeBuffers(UINT BufferCount, UINT Width, UINT Height, DXGI_FORMAT Format,
-                UINT flags) final {
+                UINT flags) override {
     /* BufferCount ignored */
+    // Modified by BCD (2026-12-02, internal DXMT texture bounds)
     if (Width == 0 || Height == 0) {
-      wsi::getWindowSize(hWnd, &desc_.Width, &desc_.Height);
-    } else {
-      desc_.Width = Width;
-      desc_.Height = Height;
+      Width = desc_.Width;
+      Height = desc_.Height;
+      wsi::getWindowSize(hWnd, &Width, &Height);
     }
+    if (Width > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION || Height > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION) {
+      static std::atomic<unsigned> refused{0};
+      if (++refused <= 8)
+        WARN("[dxmt-tex-limit] ResizeBuffers refused ", Width, "x", Height);
+      return DXGI_ERROR_INVALID_CALL;
+    }
+    desc_.Width = Width;
+    desc_.Height = Height;
     if (Format != DXGI_FORMAT_UNKNOWN) {
       if (ConvertSwapChainFormat(Format) != WMTPixelFormatInvalid)
         desc_.Format = Format;
@@ -499,6 +513,11 @@ public:
       backbuffer_desc_.Height = desc_.Height;
     }
 
+    if (desc_.Format != DXGI_FORMAT_R10G10B10A2_UNORM &&
+        colorspace_ == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) {
+      colorspace_ = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+      presenter->changeHDRMetadata(nullptr);
+    }
     ApplyLayerProps();
 
     backbuffer_desc_.Format = desc_.Format;
@@ -511,6 +530,9 @@ public:
     // CreateDeviceTexture2D returns public reference, change to private one here
     backbuffer_->AddRefPrivate();
     backbuffer_->Release();
+    lsfg_.reset();      /* madeira-bcd: lsfg: the passes are sized for the old back buffer */
+    upscaled_generated_.clear();
+    lsfg_dead_ = false;
 
     if constexpr (EnableMetalFX) {
       D3D11_TEXTURE2D_DESC1 upscaled_desc_ = backbuffer_desc_;
@@ -580,7 +602,7 @@ public:
         ConvertColorSpace(desc_.Format == DXGI_FORMAT_R16G16B16A16_FLOAT
                               ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
                               : colorspace_,
-                          LayerSupportEDR());
+                          colorspace_ == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 && LayerSupportEDR());
     if (presenter->changeLayerProperties(
             ConvertSwapChainFormat(desc_.Format), target_color_space, desc_.Width * scale_factor,
             desc_.Height * scale_factor, desc_.SampleDesc.Count
@@ -732,7 +754,7 @@ public:
   HRESULT
   STDMETHODCALLTYPE
   Present1(UINT SyncInterval, UINT PresentFlags,
-           const DXGI_PRESENT_PARAMETERS *pPresentParameters) final {
+           const DXGI_PRESENT_PARAMETERS *pPresentParameters) override {
     if (SyncInterval > 4)
       return DXGI_ERROR_INVALID_CALL;
 
@@ -791,6 +813,17 @@ public:
     if (should_exit_fs)
       SetFullscreenState(FALSE, nullptr);
 
+    /* madeira-bcd: lsfg: the pictures to show before this frame (none unless the app set MADEIRA_LSFG_CTL) */
+    std::vector<Rc<Texture>> lsfg_frames;
+    LsfgBeforePresent(lsfg_frames);
+    std::vector<Rc<Texture>> lsfg_upscaled;   /* with the MetalFX scaler on: where each generated frame is enlarged to */
+    if constexpr (EnableMetalFX) {
+      for (size_t i = 0; i < lsfg_frames.size(); i++) {
+        if (!EnsureUpscaledGenerated(i, lsfg_frames[i])) { lsfg_frames.clear(); lsfg_upscaled.clear(); break; }
+        lsfg_upscaled.push_back(upscaled_generated_[i]->texture());
+      }
+    }
+
     std::unique_lock<d3d11_device_mutex> lock(device_->mutex);
 
     device_context_->PrepareFlush();
@@ -823,6 +856,34 @@ public:
      * adds the blit. */
     if (commit_before_present_ && cmd_queue.CurrentChunk()->hasCommands())
       device_context_->Commit();
+    /* madeira-bcd: lsfg: every generated frame is presented from a command buffer of its own, committed before the next is built. The encode thread takes a drawable while it
+     * builds a command buffer and the drawable only goes to the screen when that buffer is committed; the layer has three, one of them on the screen. All the frame's
+     * presents in one buffer therefore needed one drawable more than there are as soon as two frames were added, and the next one waited for the layer's timeout
+     * (the game ran at 3 FPS); with one added, the real frame waited for the screen to give the first one back.
+     * BCD: the present state is taken here only for a frame that has generated pictures (they and the frame share it); a frame without takes it below, where it always did. */
+    std::optional<Presenter::PresentState> lsfg_state;
+    if (!lsfg_frames.empty()) {
+      if (target_)
+        presenter->changeGammaRamp(static_cast<MTLDXGIOutput *>(target_.ptr())->GetGammaRamp());   /* as below: before the state is taken */
+      lsfg_state.emplace(presenter->synchronizeLayerProperties());
+      for (size_t i = 0; i < lsfg_frames.size(); i++) {
+        auto generated_chunk = cmd_queue.CurrentChunk();
+        if constexpr (EnableMetalFX) {
+          if (i >= lsfg_upscaled.size()) break;
+          generated_chunk->emitcc([
+            this, vsync_duration, meta = lsfg_state->metadata, scaler = (lsfg_gen_own_scaler_ ? this->metalfx_scaler_gen : this->metalfx_scaler), src = lsfg_frames[i], dst = lsfg_upscaled[i]
+          ](ArgumentEncodingContext &ctx) mutable {
+            ctx.upscale(src, dst, scaler);
+            ctx.present(dst, presenter, vsync_duration, meta, true);   /* madeira-bcd frames made: a generated frame */
+          });
+        } else {
+          generated_chunk->emitcc([this, vsync_duration, meta = lsfg_state->metadata, src = lsfg_frames[i]](ArgumentEncodingContext &ctx) mutable {
+            ctx.present(src, presenter, vsync_duration, meta, true);   /* madeira-bcd frames made: a generated frame */
+          });
+        }
+        device_context_->Commit();
+      }
+    }
     auto chunk = cmd_queue.CurrentChunk();
     chunk->signal_frame_latency_fence_ = cmd_queue.CurrentFrameSeq();
     if (target_) {
@@ -834,7 +895,8 @@ public:
         this, vsync_duration, backbuffer = backbuffer_->texture(),
         sync_state = SyncFrame(++presentation_count_),
         upscaled = upscaled_backbuffer_->texture(),
-        scaler = this->metalfx_scaler, state = presenter->synchronizeLayerProperties()
+        scaler = this->metalfx_scaler,
+        state = lsfg_state ? std::move(*lsfg_state) : presenter->synchronizeLayerProperties()   /* madeira-bcd: lsfg: the state its generated frames were shown with */
       ](ArgumentEncodingContext &ctx) mutable {
         auto &scaler_info = ctx.currentFrameStatistics().last_scaler_info;
         scaler_info.type = ScalerType::Spatial;
@@ -849,7 +911,8 @@ public:
       });
     } else {
       chunk->emitcc([
-        this, vsync_duration, state = presenter->synchronizeLayerProperties(),
+        this, vsync_duration,
+        state = lsfg_state ? std::move(*lsfg_state) : presenter->synchronizeLayerProperties(),   /* madeira-bcd: lsfg: the state its generated frames were shown with */
         sync_state = SyncFrame(++presentation_count_),
         backbuffer = backbuffer_->texture()
       ](ArgumentEncodingContext &ctx) mutable {
@@ -874,10 +937,133 @@ public:
     return hr;
   };
 
+  /* madeira-bcd: lsfg (tools/patch-dxmt-lsfg.py; from Porthole's patches 0189, 0191 and 0197). */
+  /* The enlarged picture for generated frame `i` (MetalFX variant), made the way upscaled_backbuffer_ is. */
+  bool EnsureUpscaledGenerated(size_t i, Rc<Texture> &generated) {
+    /* With an sRGB back buffer the generated pictures are 16-bit floats (see lsfg::FrameGen), not the back buffer's format; the scaler of the game's own picture was
+     * made for that format and gave flickering garbage for every generated frame (2026-11-08, Schedule I with upscaling and frame generation). They get a scaler and enlarged
+     * pictures of their own in their own format; the presenter samples either the same way. */
+    auto gen_pf = generated->pixelFormat();
+    DXGI_FORMAT gen_fmt = lsfg_ ? lsfg_->generatedFormat() : backbuffer_desc_.Format;
+    bool own = gen_pf != backbuffer_->texture()->pixelFormat();
+    if (own && (!metalfx_scaler_gen || lsfg_gen_pf_ != gen_pf)) {
+      WMTFXSpatialScalerInfo info;
+      info.input_height = desc_.Height;
+      info.input_width = desc_.Width;
+      info.output_height = desc_.Height * scale_factor;
+      info.output_width = desc_.Width * scale_factor;
+      info.color_format = gen_pf;
+      info.output_format = gen_pf;
+      metalfx_scaler_gen = device_->GetMTLDevice().newSpatialScaler(info);
+      if (!metalfx_scaler_gen) return false;
+      lsfg_gen_pf_ = gen_pf;
+      upscaled_generated_.clear();
+    }
+    lsfg_gen_own_scaler_ = own;
+    while (upscaled_generated_.size() <= i) {
+      D3D11_TEXTURE2D_DESC1 d = backbuffer_desc_;
+      if (own) d.Format = gen_fmt;
+      d.Height *= scale_factor;
+      d.Width *= scale_factor;
+      Com<D3D11ResourceCommon> tex;
+      if (FAILED(dxmt::CreateDeviceTexture2D(device_, &d, nullptr, reinterpret_cast<ID3D11Texture2D1 **>(&tex))))
+        return false;
+      upscaled_generated_.push_back(std::move(tex));
+    }
+    return true;
+  }
+
+  /* Feeds this frame to the Lossless Scaling passes and returns the frames to show before it. Called before the device lock is taken
+   * (the passes go through the ordinary D3D11 interface, which takes it). Returns at once unless the app set MADEIRA_LSFG_CTL. */
+  void LsfgBeforePresent(std::vector<Rc<Texture>> &frames) {
+    auto &ctl = lsfg::control();
+    if (!ctl.available || !lsfg::processAllowed() || desc_.Width < 640 || desc_.Height < 360)
+      return;
+    auto now = std::chrono::steady_clock::now();
+    ctl.poll(now);
+    if (ctl.version != lsfg_version_) {   /* switched on or off, or a setting that needs the passes built again */
+      lsfg_version_ = ctl.version;
+      lsfg_.reset();
+      lsfg_dead_ = false;
+      lsfg_error_.clear();
+      lsfg_stat_t_ = now;
+      lsfg_stat_frames_ = lsfg_stat_made_ = lsfg_stat_fast_ = 0; lsfg_stat_cpu_ms_ = 0;
+      lsfg_dt_ = 0; lsfg_last_ = {};
+      if (!ctl.enabled) ctl.writeStatus("state=off\n");
+    }
+    if (!ctl.enabled)
+      return;
+    if (lsfg_dead_) {
+      if (now - lsfg_stat_t_ >= std::chrono::seconds(2)) { lsfg_stat_t_ = now; ctl.writeStatus("state=error\nmessage=" + lsfg_error_ + "\n"); }
+      return;
+    }
+    double dt = 0;
+    if (lsfg_last_.time_since_epoch().count() != 0)
+      dt = std::chrono::duration<double>(now - lsfg_last_).count();
+    lsfg_last_ = now;
+    if (dt > 0)
+      lsfg_dt_ = lsfg_dt_ > 0 ? lsfg_dt_ * 0.8 + std::min(dt, 0.16) * 0.2 : std::min(dt, 0.16);
+    if (!lsfg_) {
+      if (desc_.SampleDesc.Count > 1) {
+        lsfg_error_ = "this game uses a multisampled swap chain, which is not supported";
+        Logger::info("[lsfg] " + lsfg_error_);
+        lsfg_dead_ = true;
+        ctl.writeStatus("state=error\nmessage=" + lsfg_error_ + "\n");
+        return;
+      }
+      ctl.writeStatus("state=starting\n");
+      auto fg = std::make_unique<lsfg::FrameGen>(
+          device_, device_context_, backbuffer_desc_.Width, backbuffer_desc_.Height, backbuffer_desc_.Format, ctl.generated, ctl.flowDivisor, ctl.performance
+      );
+      if (!fg->ok()) {
+        lsfg_error_ = fg->error();
+        lsfg_dead_ = true;
+        lsfg_stat_t_ = now;
+        ctl.writeStatus("state=error\nmessage=" + lsfg_error_ + "\n");
+        return;
+      }
+      lsfg_ = std::move(fg);
+      lsfg_stat_t_ = now;
+      ctl.writeStatus("state=running\nmessage=waiting for the game to run slower than the screen\n");
+    }
+    double hz = ctl.screenHz > 0 ? ctl.screenHz : (init_refresh_rate_ < DBL_MAX ? init_refresh_rate_ : 60.0);
+    lsfg_stat_frames_++;
+    /* the screen has to be able to show the extra frames: a game already running near the screen's rate gets none (and no history is kept), unless asked for anyway */
+    bool can = lsfg_dt_ > 0 && dt <= 0.16 && (ctl.force || lsfg_dt_ >= ((double)lsfg_->generated() + 0.9) / hz);
+    if (!can) {
+      lsfg_->breakHistory();
+      lsfg_stat_fast_++;
+    } else {
+      std::vector<ID3D11Texture2D *> out;
+      auto t0 = std::chrono::steady_clock::now();
+      lsfg_->run(backbuffer_.ptr(), true, out);
+      lsfg_stat_cpu_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+      if (!ctl.measure)   /* "measure only": the passes ran, nothing extra is shown */
+        for (auto *o : out)
+          frames.push_back(GetTexture(static_cast<ID3D11Resource *>(o)));
+      lsfg_stat_made_ += out.size();
+    }
+    double secs = std::chrono::duration<double>(now - lsfg_stat_t_).count();
+    if (secs >= 2.0) {
+      double passes = lsfg_stat_frames_ > lsfg_stat_fast_ ? lsfg_stat_cpu_ms_ / (double)(lsfg_stat_frames_ - lsfg_stat_fast_) : 0.0;
+      Logger::info(std::format(
+          "[lsfg] {:.1f} s: game {:.1f} fps (frame {:.1f} ms), generated {:.1f}/s, frames without ({}: screen {:.0f} Hz cannot show more), passes cost {:.2f} ms on the game thread per frame",
+          secs, lsfg_stat_frames_ / secs, lsfg_dt_ * 1000.0, lsfg_stat_made_ / secs, lsfg_stat_fast_, hz, passes
+      ));
+      ctl.writeStatus(std::format(
+          "state={}\ngame={:.1f}\ngenerated={:.1f}\nwithout={}\nframes={}\nscreen={:.0f}\ncost={:.2f}\nsize={}x{}\nflow={}x{}\n",
+          lsfg_stat_made_ ? "generating" : "running", lsfg_stat_frames_ / secs, lsfg_stat_made_ / secs, lsfg_stat_fast_, lsfg_stat_frames_, hz, passes,
+          lsfg_->width(), lsfg_->height(), (UINT)(lsfg_->width() / lsfg_->flowDivisor()), (UINT)(lsfg_->height() / lsfg_->flowDivisor())
+      ));
+      lsfg_stat_t_ = now; lsfg_stat_frames_ = lsfg_stat_made_ = lsfg_stat_fast_ = 0; lsfg_stat_cpu_ms_ = 0;
+    }
+  }
+
   void UpdateStatistics(const FrameStatisticsContainer& statistics, uint64_t frame_id) {
-    hud.begin();
     auto &frame = statistics.at(frame_id - 1); // show the previous one frame statistics
     auto &average = statistics.average();
+#ifdef DXMT_DEBUG
+    hud.begin();
     Flags<FeatureCompatibility> flags = frame.compatibility_flags;
     char text[] = "---------------------------";
     if (flags.test(FeatureCompatibility::UnsupportedGeometryDraw)) {
@@ -931,6 +1117,7 @@ public:
         std::min(frame.render_pass_optimized, 999u),
         std::min(frame.clear_pass_count - frame.clear_pass_optimized, 999u), std::min(frame.clear_pass_optimized, 99u)
     ));
+#endif
 
     /* iOS-Madeira 2026-07-03: dump the same frame statistics to the log every
      * 64 frames — the HUD is invisible without MTL_HUD_ENABLED, and these
@@ -957,6 +1144,7 @@ public:
             frame.clear_pass_count - frame.clear_pass_optimized, frame.clear_pass_optimized));
       }
     }
+#ifdef DXMT_DEBUG
     {
       /* scaler info */
       auto &info = frame.last_scaler_info;
@@ -979,6 +1167,7 @@ public:
       }
     }
     hud.end();
+#endif
   }
 
   BOOL STDMETHODCALLTYPE IsTemporaryMonoSupported() final { return FALSE; };
@@ -997,11 +1186,25 @@ public:
 
   HRESULT
   STDMETHODCALLTYPE
-  SetRotation(DXGI_MODE_ROTATION Rotation) final { IMPLEMENT_ME; };
+  SetRotation(DXGI_MODE_ROTATION Rotation) final {
+    /* madeira-bcd: d11-swapchain-rotation (night round 2026-11-11, Wesnoth CF2N9T): SDL2's Direct3D 11 renderer calls this after CreateSwapChain;
+     * IMPLEMENT_ME aborted the process. A desktop swap chain has the identity rotation only. */
+    const bool identity = Rotation == DXGI_MODE_ROTATION_UNSPECIFIED || Rotation == DXGI_MODE_ROTATION_IDENTITY;
+    static std::atomic<unsigned> madeira_rotation_calls{0};
+    if (++madeira_rotation_calls <= 4)
+      Logger::info(str::format("[swapchain-rotation] madeira-bcd: SetRotation(", (unsigned)Rotation, ") -> ", identity ? "S_OK" : "DXGI_ERROR_INVALID_CALL"));
+    return identity ? S_OK : DXGI_ERROR_INVALID_CALL;
+  };
 
   HRESULT
   STDMETHODCALLTYPE
-  GetRotation(DXGI_MODE_ROTATION *pRotation) final { IMPLEMENT_ME; };
+  GetRotation(DXGI_MODE_ROTATION *pRotation) final {
+    /* madeira-bcd: d11-swapchain-rotation: the identity rotation, as a desktop swap chain reports it */
+    if (!pRotation)
+      return E_INVALIDARG;
+    *pRotation = DXGI_MODE_ROTATION_IDENTITY;
+    return S_OK;
+  };
 
   HRESULT STDMETHODCALLTYPE SetSourceSize(UINT width, UINT height) override {
     IMPLEMENT_ME
@@ -1063,9 +1266,12 @@ public:
       DXGI_COLOR_SPACE_TYPE ColorSpace, UINT *pColorSpaceSupport) override {
     if (!pColorSpaceSupport)
       return E_INVALIDARG;
-    *pColorSpaceSupport = CGColorSpace_checkColorSpaceSupported(ConvertColorSpace(ColorSpace, false))
-            ? DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT
-            : 0;
+    bool supported = ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+        ? desc_.Format == DXGI_FORMAT_R10G10B10A2_UNORM &&
+          !Config::getInstance().getOption<bool>("dxgi.forceSDR", false) &&
+          deck_hdr_control(layer_weak_.handle, DeckHDRQuery, nullptr)
+        : CGColorSpace_checkColorSpaceSupported(ConvertColorSpace(ColorSpace, false));
+    *pColorSpaceSupport = supported ? DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT : 0;
     return S_OK;
   };
 
@@ -1084,7 +1290,14 @@ public:
 
   HRESULT STDMETHODCALLTYPE
   SetColorSpace1(DXGI_COLOR_SPACE_TYPE ColorSpace) override {
-    auto target_color_space = ConvertColorSpace(ColorSpace, LayerSupportEDR());
+    UINT flags = 0;
+    CheckColorSpaceSupport(ColorSpace, &flags);
+    if (!flags) return E_INVALIDARG;
+    std::unique_lock<d3d11_device_mutex> lock(device_->mutex);
+    auto target_color_space = ConvertColorSpace(ColorSpace,
+        ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 && LayerSupportEDR());
+    if (ColorSpace != DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)
+      presenter->changeHDRMetadata(nullptr);
     if (presenter->changeLayerColorSpace(target_color_space))
       device_context_->WaitUntilGPUIdle();
     colorspace_ = ColorSpace;
@@ -1094,15 +1307,18 @@ public:
   HRESULT STDMETHODCALLTYPE SetHDRMetaData(DXGI_HDR_METADATA_TYPE Type,
                                            UINT Size,
                                            void *pMetaData) override {
-                                            return S_OK;
+    std::unique_lock<d3d11_device_mutex> lock(device_->mutex);
     if (Type == DXGI_HDR_METADATA_TYPE_NONE) {
+      if (Size) return E_INVALIDARG;
       presenter->changeHDRMetadata(nullptr);
       return S_OK;
     }
     if (Type == DXGI_HDR_METADATA_TYPE_HDR10) {
-      if (Size != sizeof(WMTHDRMetadata))
-        return E_INVALIDARG;
-      presenter->changeHDRMetadata(reinterpret_cast<const WMTHDRMetadata *>(pMetaData));
+      static_assert(sizeof(WMTHDRMetadata) == sizeof(DeckHDR10));
+      if (!pMetaData || Size != sizeof(WMTHDRMetadata)) return E_INVALIDARG;
+      WMTHDRMetadata metadata;
+      memcpy(&metadata, pMetaData, sizeof(metadata));
+      presenter->changeHDRMetadata(&metadata);
       return S_OK;
     }
     return DXGI_ERROR_UNSUPPORTED;
@@ -1149,10 +1365,99 @@ private:
   ModeSetGuard modeset_guard_;
   dxmt::mutex mutex_;
 
+  /* madeira-bcd: lsfg (tools/patch-dxmt-lsfg.py): Lossless Scaling frame generation (d3d11_lsfg.hpp). Off unless the app set MADEIRA_LSFG_CTL for this game. */
+  std::unique_ptr<lsfg::FrameGen> lsfg_;
+  std::vector<Com<D3D11ResourceCommon>> upscaled_generated_;   /* MetalFX variant: one enlarged picture per generated frame */
+  bool lsfg_dead_ = false;
+  uint32_t lsfg_version_ = ~0u;
+  std::string lsfg_error_;
+  std::chrono::steady_clock::time_point lsfg_last_{};
+  double lsfg_dt_ = 0;
+  std::chrono::steady_clock::time_point lsfg_stat_t_{};
+  uint64_t lsfg_stat_frames_ = 0, lsfg_stat_made_ = 0, lsfg_stat_fast_ = 0;
+  double lsfg_stat_cpu_ms_ = 0;
+
   std::conditional<EnableMetalFX, WMT::Reference<WMT::FXSpatialScaler>, std::monostate>::type metalfx_scaler;
+  WMT::Reference<WMT::FXSpatialScaler> metalfx_scaler_gen;   /* for generated pictures whose format is not the back buffer's */
+  WMTPixelFormat lsfg_gen_pf_ = WMTPixelFormatInvalid;
+  bool lsfg_gen_own_scaler_ = false;
   std::conditional<EnableMetalFX, Com<D3D11ResourceCommon>, std::monostate>::type upscaled_backbuffer_;
   float scale_factor = 1.0;
 };
+
+
+/* madeira x64 graphics swapchain begin */
+#if defined(__arm64ec__)
+template <bool EnableMetalFX>
+class MTLD3D11HookSwapChain final : public MTLD3D11SwapChain<EnableMetalFX> {
+  using Base = MTLD3D11SwapChain<EnableMetalFX>;
+public:
+  using Base::Base;
+  void InitializeEntries() {
+    void **original, **replacement = entry_vtable_ + 2;
+    void *object = static_cast<IDXGISwapChain4 *>(this);
+    __builtin_memcpy(&original, object, sizeof(original));
+    // 41 COM slots, two destructors, and two Itanium ABI header words.
+    for (unsigned i = 0; i < 45; ++i) entry_vtable_[i] = original[(int)i - 2];
+    for (unsigned slot : {8u, 13u, 22u, 39u})
+      entry_vtable_[2 + slot] = mad_x64_graphics_entry_pe(original[slot], &__ImageBase);
+    __builtin_memcpy(object, &replacement, sizeof(replacement));
+  }
+  MAD_X64_GRAPHICS_ENTRY HRESULT STDMETHODCALLTYPE Present(UINT sync, UINT flags) override;
+  MAD_X64_GRAPHICS_ENTRY HRESULT STDMETHODCALLTYPE Present1(
+      UINT sync, UINT flags, const DXGI_PRESENT_PARAMETERS *params) override;
+  MAD_X64_GRAPHICS_ENTRY HRESULT STDMETHODCALLTYPE ResizeBuffers(
+      UINT count, UINT width, UINT height, DXGI_FORMAT format, UINT flags) override;
+  MAD_X64_GRAPHICS_ENTRY HRESULT STDMETHODCALLTYPE ResizeBuffers1(
+      UINT count, UINT width, UINT height, DXGI_FORMAT format, UINT flags,
+      const UINT *masks, IUnknown *const *queues) override;
+private:
+  void *entry_vtable_[45];
+};
+
+template <bool EnableMetalFX>
+HRESULT STDMETHODCALLTYPE MTLD3D11HookSwapChain<EnableMetalFX>::Present(UINT sync, UINT flags) {
+  return Base::Present(sync, flags);
+}
+template <bool EnableMetalFX>
+HRESULT STDMETHODCALLTYPE MTLD3D11HookSwapChain<EnableMetalFX>::Present1(
+    UINT sync, UINT flags, const DXGI_PRESENT_PARAMETERS *params) {
+  return Base::Present1(sync, flags, params);
+}
+template <bool EnableMetalFX>
+HRESULT STDMETHODCALLTYPE MTLD3D11HookSwapChain<EnableMetalFX>::ResizeBuffers(
+    UINT count, UINT width, UINT height, DXGI_FORMAT format, UINT flags) {
+  return Base::ResizeBuffers(count, width, height, format, flags);
+}
+template <bool EnableMetalFX>
+HRESULT STDMETHODCALLTYPE MTLD3D11HookSwapChain<EnableMetalFX>::ResizeBuffers1(
+    UINT count, UINT width, UINT height, DXGI_FORMAT format, UINT flags,
+    const UINT *masks, IUnknown *const *queues) {
+  return Base::ResizeBuffers1(count, width, height, format, flags, masks, queues);
+}
+#endif
+
+template <bool EnableMetalFX>
+static IDXGISwapChain1 *CreatePatchableSwapChain(
+    IDXGIFactory1 *factory, MTLD3D11Device *device, IMTLDXGIDevice *dxgi_device,
+    HWND window, const DXGI_SWAP_CHAIN_DESC1 *desc,
+    const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *fullscreen) {
+#if defined(__arm64ec__)
+  if (mad_x64_graphics_entry_enabled()) {
+    auto *swap = new MTLD3D11HookSwapChain<EnableMetalFX>(
+        factory, device, dxgi_device, window, desc, fullscreen);
+    swap->InitializeEntries();
+    static std::atomic<bool> noted{false};
+    if (!noted.exchange(true))
+      Logger::info("[graphics-entry] x64 patchable D3D11 swapchain methods enabled (PE entries)");
+    return swap;
+  }
+#endif
+  return new MTLD3D11SwapChain<EnableMetalFX>(
+      factory, device, dxgi_device, window, desc, fullscreen);
+}
+/* madeira x64 graphics swapchain end */
+
 
 HRESULT
 CreateSwapChain(
@@ -1181,7 +1486,7 @@ CreateSwapChain(
   }
   if (env::getEnvVar("DXMT_METALFX_SPATIAL_SWAPCHAIN") == "1") {
     if (pDevice->GetMTLDevice().supportsFXSpatialScaler()) {
-      *ppSwapChain = new MTLD3D11SwapChain<true>(
+      *ppSwapChain = CreatePatchableSwapChain<true>(
           pFactory, pDevice, layer_factory.ptr(), hWnd, pDesc, pFullscreenDesc
       );
       return S_OK;
@@ -1189,7 +1494,7 @@ CreateSwapChain(
       WARN("MetalFX spatial scaler is not supported on this device");
     }
   }
-  *ppSwapChain = new MTLD3D11SwapChain<false>(
+  *ppSwapChain = CreatePatchableSwapChain<false>(
       pFactory, pDevice, layer_factory.ptr(), hWnd, pDesc, pFullscreenDesc
   );
   return S_OK;

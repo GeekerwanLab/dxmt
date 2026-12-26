@@ -8,6 +8,8 @@
 #include "dxmt_mem_census.hpp"
 #include "dxmt_bcn.hpp"
 #include "util_madeira_switch.hpp"
+#include "util_env.hpp"
+#include "dxmt_opt_policy.hpp"
 
 namespace dxmt {
 
@@ -29,6 +31,15 @@ namespace dxmt {
   WMT::Buffer buffer;                                                                                                  \
   size_t buffer##_offset;                                                                                              \
   if (!(buffer = allocateGpuHeap(size, buffer##_offset))) {                                                            \
+    flushInternal();                                                                                                   \
+    continue;                                                                                                          \
+  }
+
+#define ALLOC_GPU_MAPPED(buffer, cpu_ptr, size)                                                                        \
+  WMT::Buffer buffer;                                                                                                  \
+  size_t buffer##_offset;                                                                                              \
+  void *cpu_ptr = nullptr;                                                                                             \
+  if (!(buffer = allocateGpuHeapMapped(size, buffer##_offset, cpu_ptr))) {                                             \
     flushInternal();                                                                                                   \
     continue;                                                                                                          \
   }
@@ -353,6 +364,42 @@ void bc_decode_image(const uint8_t *src, size_t src_pitch, uint8_t *dst, uint32_
   }
 }
 
+static bool
+OptBCDirectDecodeEnabled() noexcept {
+  static const bool enabled = [] {
+    const std::string v = env::getEnvVar("DXMT_OPT_BC_DIRECT_DECODE");
+    if (v == "0" || v == "false" || v == "off")
+      return false;
+    return true;
+  }();
+  return enabled;
+}
+
+bool bc_decode_image_to_buffer(const uint8_t *src, size_t src_pitch, uint32_t width,
+                               uint32_t height, int kind, WMT::Buffer dst_buffer,
+                               uint64_t dst_offset, void *dst_cpu_base) {
+  if (dst_cpu_base != nullptr) {
+    bc_decode_image(src, src_pitch, static_cast<uint8_t *>(dst_cpu_base) + dst_offset, width, height, kind);
+    return true;
+  }
+  const uint32_t tsz = bc_decode_texel_size(kind);
+  size_t dec_pitch = 0;
+  size_t dec_slice = 0;
+  uint32_t strip_rows = 0;
+  if (!opt::ComputeBCStripDimensions(width, height, tsz, 2u << 20, dec_pitch, dec_slice, strip_rows))
+    return false;
+  std::unique_ptr<uint8_t[]> strip(new (std::nothrow) uint8_t[size_t(strip_rows) * dec_pitch]);
+  if (!strip)
+    return false;
+  for (uint32_t y0 = 0; y0 < height; y0 += strip_rows) {
+    const uint32_t h = std::min(strip_rows, height - y0);
+    const size_t by0 = y0 >> 2;
+    bc_decode_image(src + by0 * src_pitch, src_pitch, strip.get(), width, h, kind);
+    dst_buffer.updateContents(dst_offset + size_t(y0) * dec_pitch, strip.get(), size_t(h) * dec_pitch);
+  }
+  return true;
+}
+
 void bc_decode_image_half(const uint8_t *src, size_t src_pitch, uint8_t *dst, uint32_t width,
                           uint32_t height, int kind) {
   const uint32_t bx_n = width / 4, by_n = height / 4;
@@ -562,16 +609,21 @@ ResourceInitializer::initWithData(
   }
 
   const int bc_kind = bc_decode_kind(texture->pixelFormat());
+  bool bc_direct_decode = false;
+  size_t bc_src_row_pitch = row_pitch;
+  size_t bc_src_depth_pitch = depth_pitch;
+  const uint8_t *bc_src_data = static_cast<const uint8_t *>(data);
   if (bc_kind && !is_3d_tex && !device_.supportsBCTextureCompression()) {
     const uint32_t out_texel = bc_decode_texel_size(bc_kind);
-    const size_t out_bytes = (size_t)width_sub * height_sub * out_texel;
-    decoded.reset(new (std::nothrow) uint8_t[out_bytes]);
-    if (decoded) {
-      bc_decode_image((const uint8_t *)data, row_pitch, decoded.get(), width_sub, height_sub, bc_kind);
-      data = decoded.get();
+    size_t out_pitch = 0;
+    size_t out_bytes = 0;
+    if (opt::ShouldUseDirectBCDecode(
+            OptBCDirectDecodeEnabled(), true, false, 1u, width_sub, height_sub, out_texel, out_pitch, out_bytes
+        )) {
+      bc_direct_decode = true;
       block_size = 1u;                 /* decoded output is not block-compressed */
       texel_size = out_texel;
-      row_pitch = (size_t)width_sub * out_texel;
+      row_pitch = out_pitch;
       depth_pitch = out_bytes;
       static const char *const kName[] = {
         "?", "BC1", "BC2", "BC3", "BC4u", "BC5u", "?", "BC7",
@@ -581,10 +633,31 @@ ResourceInitializer::initWithData(
       if (n < 6 || (n & 0x1ff) == 0)
         ERR("[bc-decode] ml679 #", n, " ", kName[bc_kind & 15], " ", width_sub, "x",
             height_sub, " level=", level, " slice=", slice, " -> ", out_texel, "B/texel ",
-            out_bytes, "B");
+            out_bytes, "B (direct)");
       n++;
     } else {
-      ERR("[bc-decode] ml654 OOM decoding ", width_sub, "x", height_sub, " — upload skipped");
+      out_bytes = (size_t)width_sub * height_sub * out_texel;
+      decoded.reset(new (std::nothrow) uint8_t[out_bytes]);
+      if (decoded) {
+        bc_decode_image((const uint8_t *)data, row_pitch, decoded.get(), width_sub, height_sub, bc_kind);
+        data = decoded.get();
+        block_size = 1u;                 /* decoded output is not block-compressed */
+        texel_size = out_texel;
+        row_pitch = (size_t)width_sub * out_texel;
+        depth_pitch = out_bytes;
+        static const char *const kName[] = {
+          "?", "BC1", "BC2", "BC3", "BC4u", "BC5u", "?", "BC7",
+          "?", "?", "?", "?", "?", "?", "BC4s", "BC5s"
+        };
+        static unsigned n;
+        if (n < 6 || (n & 0x1ff) == 0)
+          ERR("[bc-decode] ml679 #", n, " ", kName[bc_kind & 15], " ", width_sub, "x",
+              height_sub, " level=", level, " slice=", slice, " -> ", out_texel, "B/texel ",
+              out_bytes, "B");
+        n++;
+      } else {
+        ERR("[bc-decode] ml654 OOM decoding ", width_sub, "x", height_sub, " — upload skipped");
+      }
     }
   }
 
@@ -605,21 +678,38 @@ ResourceInitializer::initWithData(
   do {
     RETAIN(allocation);
     ALLOC_BLIT(wmtcmd_blit_copy_from_buffer_to_texture, copy);
-    ALLOC_GPU(temp, total_bytes_needed);
+    ALLOC_GPU_MAPPED(temp, temp_cpu, total_bytes_needed);
 
-    for (auto depth = 0u; depth < depth_sub; depth++) {
-      if (bytes_per_row_increment != bytes_per_row_needed) {
-        for (auto row = 0u; row < (align(height_sub, block_size) / block_size); row++) {
-          auto offset = temp_offset + depth * bytes_per_image_needed + row * bytes_per_row_needed;
-          auto length = bytes_per_row_valid;
-          auto src_data = ptr_add(data, depth * bytes_per_image_increment + row * bytes_per_row_increment);
+    if (bc_direct_decode) {
+      bool decode_ok = true;
+      for (auto depth = 0u; depth < depth_sub; depth++) {
+        auto offset = temp_offset + depth * bytes_per_image_needed;
+        auto src_slice = bc_src_data + size_t(depth) * bc_src_depth_pitch;
+        if (!bc_decode_image_to_buffer(src_slice, bc_src_row_pitch, width_sub, height_sub, bc_kind, temp, offset, temp_cpu)) {
+          ERR("[bc-decode] ml654 OOM strip-decoding ", width_sub, "x", height_sub, " — upload skipped");
+          decode_ok = false;
+          break;
+        }
+      }
+      if (!decode_ok) {
+        copy->type = WMTBlitCommandNop;
+        break;
+      }
+    } else {
+      for (auto depth = 0u; depth < depth_sub; depth++) {
+        if (bytes_per_row_increment != bytes_per_row_needed) {
+          for (auto row = 0u; row < (align(height_sub, block_size) / block_size); row++) {
+            auto offset = temp_offset + depth * bytes_per_image_needed + row * bytes_per_row_needed;
+            auto length = bytes_per_row_valid;
+            auto src_data = ptr_add(data, depth * bytes_per_image_increment + row * bytes_per_row_increment);
+            temp.updateContents(offset, src_data, length);
+          }
+        } else {
+          auto offset = temp_offset + depth * bytes_per_image_needed;
+          auto length = bytes_per_image_valid;
+          auto src_data = ptr_add(data, depth * bytes_per_image_increment);
           temp.updateContents(offset, src_data, length);
         }
-      } else {
-        auto offset = temp_offset + depth * bytes_per_image_needed;
-        auto length = bytes_per_image_valid;
-        auto src_data = ptr_add(data, depth * bytes_per_image_increment);
-        temp.updateContents(offset, src_data, length);
       }
     }
 
@@ -672,6 +762,23 @@ ResourceInitializer::flushToWait() {
 }
 
 void
+ResourceInitializer::trimMemory(opt::MemoryPressureTier pressure) {
+  if (pressure < opt::MemoryPressureTier::Warn)
+    return;
+  std::lock_guard<dxmt::mutex> lock(mutex_);
+  cached_coherent_seq_id = upload_queue_event_.signaledValue();
+  gpu_command_heap_allocator.trim_blocks(cached_coherent_seq_id, pressure);
+  if (pressure >= opt::MemoryPressureTier::Critical && idle() && cached_coherent_seq_id >= current_seq_id_ - 1 &&
+      zero_buffer_.handle) {
+    if (zero_buffer_census_)
+      mem_census_sub(MEMOWN_INIT_UPLOAD, zero_buffer_census_);
+    zero_buffer_ = {};
+    zero_buffer_size_ = 0;
+    zero_buffer_census_ = 0;
+  }
+}
+
+void
 ResourceInitializer::reset() {
   cpu_command_heap_offset = 0;
   upload_bytes_since_flush_ = 0;
@@ -705,11 +812,18 @@ ResourceInitializer::encode(WMT::CommandBuffer cmdbuf) {
 
 WMT::Buffer
 ResourceInitializer::allocateGpuHeap(size_t size, size_t &offset) {
+  void *unused_cpu = nullptr;
+  return allocateGpuHeapMapped(size, offset, unused_cpu);
+}
+
+WMT::Buffer
+ResourceInitializer::allocateGpuHeapMapped(size_t size, size_t &offset, void *&cpu_mapping) {
   auto [block, offset_] = gpu_command_heap_allocator.allocate(
       current_seq_id_, cached_coherent_seq_id, size, kResourceInitializerGpuUploadHeapAlignment
   );
   upload_bytes_since_flush_ += size;
   offset = offset_;
+  cpu_mapping = block.cpu_mapping;
   return block.buffer;
 }
 

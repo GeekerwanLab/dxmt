@@ -1,7 +1,9 @@
 #pragma once
 #include "dxmt_buffer.hpp"
+#include "dxmt_opt_policy.hpp"
 #include "dxmt_texture.hpp"
 #include <deque>
+#include <vector>
 
 namespace dxmt {
 
@@ -22,6 +24,12 @@ public:
   void updateImmediateName(uint64_t current_seq_id, Rc<BufferAllocation> &&allocation, uint32_t suballocation, bool owned_by_command_list);
   void recycle(uint64_t current_seq_id, Rc<BufferAllocation> &&allocation);
   uint32_t nextSuballocation();
+  size_t trim(uint64_t coherent_seq_id, opt::MemoryPressureTier pressure);
+  static size_t trimAll(uint64_t coherent_seq_id, opt::MemoryPressureTier pressure);
+  static void setPressureTier(opt::MemoryPressureTier pressure);
+  static opt::MemoryPressureTier currentPressureTier();
+
+  ~DynamicBuffer();
 
   Rc<BufferAllocation>
   immediateName() {
@@ -66,6 +74,7 @@ private:
   uint32_t name_suballocation_ = 0;
   bool owned_by_command_list_ = false;
   bool trimmed_last_ = false;      /* ml685: trim-regret latch */
+  size_t trimLocked(uint64_t coherent_seq_id, opt::MemoryPressureTier pressure, std::vector<Rc<BufferAllocation>> &out);
 };
 
 class DynamicLinearTexture {
@@ -76,6 +85,12 @@ public:
   Rc<TextureAllocation> allocate(uint64_t coherent_seq_id);
   void updateImmediateName(uint64_t current_seq_id, Rc<TextureAllocation> &&allocation, bool owned_by_command_list);
   void recycle(uint64_t current_seq_id, Rc<TextureAllocation> &&allocation);
+  size_t trim(uint64_t coherent_seq_id, opt::MemoryPressureTier pressure);
+  static size_t trimAll(uint64_t coherent_seq_id, opt::MemoryPressureTier pressure);
+  static void setPressureTier(opt::MemoryPressureTier pressure);
+  static opt::MemoryPressureTier currentPressureTier();
+
+  ~DynamicLinearTexture();
 
   Rc<TextureAllocation>
   immediateName() {
@@ -105,6 +120,7 @@ private:
   dxmt::mutex mutex_;
   Rc<TextureAllocation> name_;
   bool owned_by_command_list_ = false;
+  size_t trimLocked(uint64_t coherent_seq_id, opt::MemoryPressureTier pressure, std::vector<Rc<TextureAllocation>> &out);
 };
 
 } // namespace dxmt

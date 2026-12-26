@@ -2,6 +2,7 @@
 #include "com/com_guid.hpp"
 #include "d3d11_device_child.hpp"
 #include "dxmt_occlusion_query.hpp"
+#include "dxmt_opt_policy.hpp"
 #include "log/log.hpp"
 #include "../d3d10/d3d10_query.hpp"
 
@@ -121,9 +122,34 @@ enum class EventState {
 
 constexpr size_t kEventStallThreshold = 64;
 
+/* madeira-bcd d11-query-park-v1 (tools/patch-dxmt-d11-query-park.py): burst polling of an event query. Two pending polls less than this apart
+ * continue a burst; after kEventPollsBeforePark of them the immediate context parks the caller on the queue's shared event (GetData). */
+constexpr uint64_t kEventPollBurstGapNs = 250 * 1000;
+constexpr uint32_t kEventPollsBeforePark = 2;
+
 struct MTLD3D11EventQuery : public ID3D11Query {
   virtual void Issue(uint64_t current_seq_id) = 0;
   virtual EventState CheckEventState(uint64_t coherent_seq_id) = 0;
+  /* madeira-bcd d11-query-stuck-v1 (round 624; tools/patch-dxmt-d11-query-stuck.py): the event id the query waits for, for
+   * [query-stuck]. Reads only. */
+  virtual uint64_t ShouldBeSignaledAt() const { return 0; }
+  /* madeira-bcd d11-query-park-v1: the command chunk that was being recorded when the query was issued (its signal reaches the GPU only once that
+   * chunk is committed), and the burst counter of its pending polls. Defaults: no parking. */
+  virtual void SetIssueChunk(uint64_t chunk_seq_id) { (void)chunk_seq_id; }
+  virtual uint64_t IssueChunk() const { return 0; }
+  /* Records a pending poll at now_ns; true when it continues a burst long enough to park on. */
+  virtual bool NotePendingPoll(uint64_t now_ns) { (void)now_ns; return false; }
+  /* GLaDiOS real GPU timestamps: track the chunk and sample point for TIMESTAMP / TIMESTAMP_DISJOINT. */
+  virtual void SetTimestampSample(uint64_t chunk_seq_id, opt::TimestampSamplePoint point, bool has_gpu_work) {
+    (void)chunk_seq_id;
+    (void)point;
+    (void)has_gpu_work;
+  }
+  virtual uint64_t TimestampChunk() const { return 0; }
+  virtual opt::TimestampSamplePoint TimestampPoint() const { return opt::TimestampSamplePoint::End; }
+  virtual bool TimestampHasGpuWork() const { return false; }
+  virtual void SetDisjointBeginChunk(uint64_t chunk_seq_id) { (void)chunk_seq_id; }
+  virtual uint64_t DisjointBeginChunk() const { return 0; }
 };
 
 template <typename DataType>
@@ -138,6 +164,12 @@ public:
     state = QueryState::Issued;
     should_be_signaled_at = current_seq_id;
     stall_counter = 0;
+    issue_chunk = 0;   /* madeira-bcd d11-query-park-v1 */
+    poll_burst = 0;
+    last_pending_poll_ns = 0;
+    timestamp_chunk = 0;
+    timestamp_point = opt::TimestampSamplePoint::End;
+    timestamp_has_gpu_work = false;
   }
 
   EventState CheckEventState(uint64_t coherent_seq_id) override {
@@ -158,10 +190,42 @@ public:
     return EventState::Stall;
   };
 
+  uint64_t ShouldBeSignaledAt() const override { return should_be_signaled_at; }   /* madeira-bcd d11-query-stuck-v1 */
+
+  /* madeira-bcd d11-query-park-v1 */
+  void SetIssueChunk(uint64_t chunk_seq_id) override { issue_chunk = chunk_seq_id; }
+  uint64_t IssueChunk() const override { return issue_chunk; }
+  bool NotePendingPoll(uint64_t now_ns) override {
+    if (last_pending_poll_ns && now_ns - last_pending_poll_ns <= kEventPollBurstGapNs)
+      poll_burst = poll_burst < kEventPollsBeforePark + 1 ? poll_burst + 1 : kEventPollsBeforePark + 1;
+    else
+      poll_burst = 1;
+    last_pending_poll_ns = now_ns;
+    return poll_burst > kEventPollsBeforePark;
+  }
+
+  void SetTimestampSample(uint64_t chunk_seq_id, opt::TimestampSamplePoint point, bool has_gpu_work) override {
+    timestamp_chunk = chunk_seq_id;
+    timestamp_point = point;
+    timestamp_has_gpu_work = has_gpu_work;
+  }
+  uint64_t TimestampChunk() const override { return timestamp_chunk; }
+  opt::TimestampSamplePoint TimestampPoint() const override { return timestamp_point; }
+  bool TimestampHasGpuWork() const override { return timestamp_has_gpu_work; }
+  void SetDisjointBeginChunk(uint64_t chunk_seq_id) override { disjoint_begin_chunk = chunk_seq_id; }
+  uint64_t DisjointBeginChunk() const override { return disjoint_begin_chunk; }
+
 private:
   QueryState state = QueryState::Undefined;
   uint32_t stall_counter = 0;
   uint64_t should_be_signaled_at = 0;
+  uint64_t issue_chunk = 0;   /* madeira-bcd d11-query-park-v1 */
+  uint32_t poll_burst = 0;
+  uint64_t last_pending_poll_ns = 0;
+  uint64_t timestamp_chunk = 0;
+  uint64_t disjoint_begin_chunk = 0;
+  opt::TimestampSamplePoint timestamp_point = opt::TimestampSamplePoint::End;
+  bool timestamp_has_gpu_work = false;
 };
 
 HRESULT CreateOcculusionQuery(MTLD3D11Device *pDevice,

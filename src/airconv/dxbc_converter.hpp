@@ -104,6 +104,7 @@ public:
   bool use_samplepos = false;
   std::vector<PhaseInfo> phases;
   uint32_t pull_mode_reg_mask = 0;
+  uint32_t madeira_unsupported_opcode = 0; /* madeira-bcd: airconv-unhandled-op */
 };
 
 Instruction readInstruction(
@@ -427,6 +428,7 @@ public:
   /* SM50Initialize drops bbs and signature_handlers and keeps the bytecode;
    * see with_parsed_program */
   std::vector<uint8_t> bytecode;
+  uint32_t madeira_sha8 = 0;   /* madeira-bcd: gow experiments -- registry key (MADEIRA_GPU_TRACE) */
   microsoft::D3D10_SB_TOKENIZED_PROGRAM_TYPE shader_type;
   uint32_t madeira_sm_major = 5; /* madeira-bcd: vertex fetch bounds */
   /* for domain shader, it refers to patch constant input count */

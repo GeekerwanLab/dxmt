@@ -2,6 +2,7 @@
 #include <atomic>
 #include "Metal.hpp"
 #include "dxmt_deptrack.hpp"
+#include "dxmt_opt_policy.hpp"
 #include "dxmt_residency.hpp"
 #include "dxmt_allocation.hpp"
 #include "rc/util_rc_ptr.hpp"
@@ -19,6 +20,7 @@ enum class TextureAllocationFlag : uint32_t {
   OwnedByCommandList = 3,
   GpuManaged = 4,
   Shared = 5,
+  Memoryless = 6,
 };
 
 typedef unsigned TextureViewKey;
@@ -129,6 +131,9 @@ public:
   uint64_t gpuResourceID;
   mach_port_t machPort;
   EncoderDepKey depkey;
+  /* GLaDiOS TBDR: lazily materialized Private fallback for a Memoryless
+   * allocation (encode-thread only). */
+  Rc<TextureAllocation> materialized_private;
 
 private:
   TextureAllocation(
@@ -282,7 +287,17 @@ public:
   static constexpr TextureViewKey fullView = 0;
 
   Rc<TextureAllocation> allocate(Flags<TextureAllocationFlag> flags);
+  Rc<TextureAllocation> allocatePrivateFallback(Flags<TextureAllocationFlag> flags);
   Rc<TextureAllocation> import(mach_port_t mach_port);
+
+  bool
+  isMemorylessDisqualified() const {
+    return memoryless_disqualified_.load(std::memory_order_relaxed);
+  }
+  void
+  disqualifyMemoryless() {
+    memoryless_disqualified_.store(true, std::memory_order_relaxed);
+  }
 
   // A second device needs its own dependency tracking over the same Metal texture.
   Rc<Texture> shareTo(WMT::Device device);
@@ -314,6 +329,7 @@ private:
   uint32_t mip_bias_ = 0;          /* ml745, see mipBias() */
   std::atomic<uint32_t> lost_levels_{0}; /* ml1252, see lostLevels() */
   std::atomic<uint32_t> level_gen_[16] = {}; /* ml1256, see levelGen() */
+  std::atomic<bool> memoryless_disqualified_{false};
   unsigned bytes_per_image_ = 0;
   unsigned bytes_per_row_ = 0;
 
@@ -330,13 +346,23 @@ class RenamableTexturePool {
 public:
   void incRef();
   void decRef();
-  Rc<TextureAllocation> getNext(uint64_t frame_);
+  Rc<TextureAllocation> getNext(uint64_t seq_id);
+  size_t trim(uint64_t coherent_seq_id, opt::MemoryPressureTier pressure);
+  static size_t trimAll(uint64_t coherent_seq_id, opt::MemoryPressureTier pressure);
 
   RenamableTexturePool(Texture *texture, size_t capacity,Flags<TextureAllocationFlag> allocation_flags);
+  ~RenamableTexturePool();
 
 private:
+  size_t trimLocked(
+      uint64_t coherent_seq_id, opt::MemoryPressureTier pressure, std::vector<Rc<TextureAllocation>> &out
+  );
+
   Rc<Texture> texture_;
   std::vector<Rc<TextureAllocation>> allocations_;
+  std::vector<uint64_t> last_used_seq_;
+  TextureAllocation *active_ = nullptr;
+  dxmt::mutex mutex_;
   uint64_t last_frame_ = 0;
   Flags<TextureAllocationFlag> allocation_flags_;
   unsigned capacity_;

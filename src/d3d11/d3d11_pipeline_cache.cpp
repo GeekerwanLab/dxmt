@@ -4,7 +4,9 @@
 #include "d3d11_shader.hpp"
 #include "d3d11_pipeline.hpp"
 #include "dxmt_shader_cache.hpp"
+#include "dxmt_opt_policy.hpp"
 #include "dxmt_tasks.hpp"
+#include "util_env.hpp"
 #include "log/log.hpp"
 #include "config/config.hpp"   /* ml1222: d3d11.keepShaderIR */
 #include "sha1/sha1_util.hpp"
@@ -303,13 +305,18 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
   std::unordered_map<Sha1Digest, std::unique_ptr<CachedSM50Shader>> shaders_;
   std::shared_mutex mutex_shares;
 
-  /* ml1222: d3d11.keepShaderIR=1 keeps every shader object as SM50Initialize
-   * returns it (what airconv alone does).
-   * madeira-bcd: that is the default here (upstream drops unless the option is
-   * 1). A game's file turns the drop on with dxmt = d3d11.keepShaderIR=0; with
-   * the option unset no bytecode is copied, no object is destroyed and
-   * nothing is logged. */
-  bool keep_shader_ir_ = Config::getInstance().getOption<int>("d3d11.keepShaderIR", 1) != 0;
+  /* ml1222 / GLaDiOS: d3d11.keepShaderIR=1 keeps every shader object as
+   * SM50Initialize returns it; default is 0 (drop after extracting reflection
+   * and argument metadata, retaining only DXBC bytecode for rare reparses).
+   * Override via config d3d11.keepShaderIR=1 or env DXMT_KEEP_SHADER_IR=1. */
+  bool keep_shader_ir_ = [] {
+    const std::string env_v = env::getEnvVar("DXMT_KEEP_SHADER_IR");
+    if (env_v == "1" || env_v == "true" || env_v == "on")
+      return true;
+    if (env_v == "0" || env_v == "false" || env_v == "off")
+      return false;
+    return Config::getInstance().getOption<int>("d3d11.keepShaderIR", opt::DefaultKeepShaderIR() ? 1 : 0) != 0;
+  }();
   std::atomic<uint64_t> ir_shaders_{0}, ir_bytecode_bytes_{0}, ir_reparsed_{0}, ir_reparsed_bytes_{0};
 
   void NoteShaderCached(size_t bytecode_length) {

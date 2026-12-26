@@ -142,6 +142,13 @@ std::atomic<uint32_t> g_q_flushed;
 std::atomic<uint32_t> g_q_completions;
 std::atomic<uint64_t> g_q_latency_ns;
 std::atomic<uint32_t> g_q_latency_max_us;
+/* madeira-bcd d3d9-query-park-v1: parked time and a 0.5 ms histogram of issue-to-complete (the last bucket: 64 ms and more). */
+constexpr unsigned kQueryLatBuckets = 129;
+std::atomic<uint64_t> g_q_park_ns;
+std::atomic<uint32_t> g_q_lat_hist[kQueryLatBuckets];
+std::atomic<int> g_q_park_clock{-1};   /* -1 unread, 0 off, 1 on */
+uint64_t g_prev_q_park_ns;
+uint32_t g_prev_q_lat_hist[kQueryLatBuckets];
 
 /* MADEIRA [bc-decode]: see d3d9_census.hpp. Global relaxed atomics rather than
  * the per-thread block the 317 method counters use: a decode is a whole
@@ -160,6 +167,12 @@ uint64_t g_prev_bc_base_levels;
 uint64_t g_prev_bc_in_bytes;
 uint64_t g_prev_bc_out_bytes;
 uint64_t g_prev_bc_ns;
+
+/* madeira-bcd: DXMT_D9_IB_RANGE's buffer refresh counters (see d3d9_census.hpp). */
+std::atomic<uint64_t> g_rf_count[kRefreshKinds];
+std::atomic<uint64_t> g_rf_bytes[kRefreshKinds];
+uint64_t g_prev_rf_count[kRefreshKinds];
+uint64_t g_prev_rf_bytes[kRefreshKinds];
 
 uint32_t g_prev_q_issued;
 uint32_t g_prev_q_flushed;
@@ -275,6 +288,28 @@ void reportBcDecode(const char *why) {
         (double)out_b / 1048576.0, (double)ns / 1e6);
 }
 
+/* madeira-bcd: DXMT_D9_IB_RANGE. One window of the buffer refresh counters, per presented frame. */
+void reportRefresh(uint32_t frames) {
+  double f = frames ? (double)frames : 1.0;
+  uint64_t n[kRefreshKinds], b[kRefreshKinds];
+  for (unsigned k = 0; k < kRefreshKinds; k++) {
+    uint64_t c = g_rf_count[k].load(std::memory_order_relaxed);
+    uint64_t y = g_rf_bytes[k].load(std::memory_order_relaxed);
+    n[k] = c - g_prev_rf_count[k];
+    b[k] = y - g_prev_rf_bytes[k];
+    g_prev_rf_count[k] = c;
+    g_prev_rf_bytes[k] = y;
+  }
+  /* madeira-bcd: DXMT_D9_VB_RANGE: the vertex buffer's range fields (stores, renames, MB, draws whose bytes were already stored) end the line. */
+  line("buffer refresh per frame: vb whole %.1f (%.2f MB) | ib whole %.1f (%.2f MB) | ib range %.1f + %.1f renamed (%.3f MB), %.1f "
+       "already stored | vb range %.1f + %.1f renamed (%.3f MB), %.1f already stored",
+       n[kRefreshVbWhole] / f, b[kRefreshVbWhole] / f / 1048576.0, n[kRefreshIbWhole] / f, b[kRefreshIbWhole] / f / 1048576.0,
+       n[kRefreshIbRange] / f, n[kRefreshIbRangeRenamed] / f,
+       (b[kRefreshIbRange] + b[kRefreshIbRangeRenamed]) / f / 1048576.0, n[kRefreshIbRangeSkip] / f, n[kRefreshVbRange] / f,
+       n[kRefreshVbRangeRenamed] / f, (b[kRefreshVbRange] + b[kRefreshVbRangeRenamed]) / f / 1048576.0,
+       n[kRefreshVbRangeSkip] / f);
+}
+
 /* MADEIRA: one window's worth of the query-poll instrument. Same windowing
  * rule as the census itself -- unsigned wrap arithmetic against the previous
  * summary's snapshot, so a wrapped counter still yields the right delta. */
@@ -296,6 +331,34 @@ void reportQueries(uint32_t frames) {
   uint32_t w_done = done - g_prev_q_completions;
   uint64_t w_latency = latency - g_prev_q_latency_ns;
 
+  /* madeira-bcd d3d9-query-park-v1: this window's parked time and latency histogram (MADEIRA_FRAME_STATS only) */
+  const bool w_park_on = queryParkClock();
+  uint64_t w_park_ns = 0;
+  uint32_t w_hist[kQueryLatBuckets] = {}, w_hist_total = 0;
+  if (w_park_on) {
+    uint64_t park = g_q_park_ns.load(std::memory_order_relaxed);
+    w_park_ns = park - g_prev_q_park_ns;
+    g_prev_q_park_ns = park;
+    for (unsigned k = 0; k < kQueryLatBuckets; k++) {
+      uint32_t c = g_q_lat_hist[k].load(std::memory_order_relaxed);
+      w_hist[k] = c - g_prev_q_lat_hist[k];
+      g_prev_q_lat_hist[k] = c;
+      w_hist_total += w_hist[k];
+    }
+  }
+  /* the upper edge (ms) of the bucket that holds percentile p of this window's completions */
+  auto w_pct = [&](uint32_t p) -> double {
+    uint32_t want = (uint32_t)(((uint64_t)w_hist_total * p + 99) / 100), seen = 0;
+    if (!want)
+      want = 1;
+    for (unsigned k = 0; k < kQueryLatBuckets; k++) {
+      seen += w_hist[k];
+      if (seen >= want)
+        return (double)(k + 1) * 0.5;
+    }
+    return (double)kQueryLatBuckets * 0.5;
+  };
+
   if (!w_issued && !w_polls) {
     qline("no query traffic this window");
   } else {
@@ -305,6 +368,11 @@ void reportQueries(uint32_t frames) {
     qline("completions=%u polls_per_completion=%.1f issue_to_complete_avg=%.1fus worst_ever=%uus", w_done,
           w_done ? (double)w_polls / (double)w_done : 0.0, w_done ? (double)w_latency / (double)w_done / 1000.0 : 0.0,
           worst);
+    if (w_park_on)
+      qline("parked %.2f ms/f in the fence wait (%.0f ms this window) | issue_to_complete p50 <=%.1fms p90 <=%.1fms p99 <=%.1fms%s",
+            frames ? (double)w_park_ns / 1e6 / (double)frames : 0.0, (double)w_park_ns / 1e6,
+            w_hist_total ? w_pct(50) : 0.0, w_hist_total ? w_pct(90) : 0.0, w_hist_total ? w_pct(99) : 0.0,
+            w_hist[kQueryLatBuckets - 1] ? " (some 64 ms or more)" : "");
   }
 
   g_prev_q_issued = issued;
@@ -384,6 +452,7 @@ void report() {
     line("buffer lock bytes:%s", buf);
   }
 
+  reportRefresh(frames);
   reportQueries(frames);
   reportBcDecode("census-summary");
 
@@ -592,6 +661,56 @@ void bcDecode(bool is_base_level, uint64_t in_bytes, uint64_t out_bytes, uint64_
 
 /* MADEIRA [d3d9-query] counters. Unconditional on g_on like the histograms:
  * the callers already test it, and these are not on a 317-slot hot path. */
+/* madeira-bcd d9-texfmt-v1: see d3d9_census.hpp. Texture creation is rare next to draws: a spinlock and a 64-entry table. */
+void textureFormat(unsigned kind, unsigned format, unsigned pool, unsigned usage, unsigned metal, unsigned width, unsigned height,
+                   unsigned depth, unsigned levels) {
+  struct Seen {
+    unsigned kind, format, pool, usage;
+    uint32_t count;
+  };
+  static Seen seen[64];
+  static unsigned nseen, lines;
+  static std::atomic<bool> busy{false};
+  static const char *const kinds[3] = {"2D", "cube", "volume"};
+  static const char *const pools[4] = {"DEFAULT", "MANAGED", "SYSTEMMEM", "SCRATCH"};
+  char name[16], buf[256];
+  unsigned i;
+  uint32_t n;
+
+  if (!g_on)
+    return;
+  while (busy.exchange(true, std::memory_order_acquire))
+    ;
+  for (i = 0; i < nseen; i++)
+    if (seen[i].kind == kind && seen[i].format == format && seen[i].pool == pool && seen[i].usage == usage)
+      break;
+  if (i == nseen) {
+    if (nseen == 64) {
+      busy.store(false, std::memory_order_release);
+      return;
+    }
+    seen[nseen++] = Seen{kind, format, pool, usage, 0};
+  }
+  n = ++seen[i].count;
+  if ((n != 1 && n != 100 && n != 1000) || lines >= 40) {
+    busy.store(false, std::memory_order_release);
+    return;
+  }
+  lines++;
+  busy.store(false, std::memory_order_release);
+  /* a FOURCC (DXT1, ATI2, ...) as its four letters, every other format as its number */
+  if (format > 0xff && ((format & 0xff) >= 0x20 && (format & 0xff) < 0x7f) && (((format >> 8) & 0xff) >= 0x20 && ((format >> 8) & 0xff) < 0x7f) &&
+      (((format >> 16) & 0xff) >= 0x20 && ((format >> 16) & 0xff) < 0x7f) && ((format >> 24) >= 0x20 && (format >> 24) < 0x7f))
+    snprintf(name, sizeof(name), "%c%c%c%c", (char)(format & 0xff), (char)((format >> 8) & 0xff), (char)((format >> 16) & 0xff),
+             (char)(format >> 24));
+  else
+    snprintf(name, sizeof(name), "%u", format);
+  snprintf(buf, sizeof(buf), "%s fmt=%s pool=%s usage=%#x metal=%u%s first=%ux%ux%u levels=%u count=%u", kind < 3 ? kinds[kind] : "?",
+           name, pool < 4 ? pools[pool] : "?", usage, metal, metal ? "" : " (none: the create fails)", width, height, depth, levels,
+           (unsigned)n);
+  Logger::info(std::string("[d3d9-tex-fmt] ") + buf);
+}
+
 void queryIssued() {
   g_q_issued.fetch_add(1, std::memory_order_relaxed);
 }
@@ -618,11 +737,30 @@ void queryPoll(bool complete, bool parked) {
     bump(c->q_polls_parked);
 }
 
+/* madeira-bcd d3d9-query-park-v1: MADEIRA_FRAME_STATS as the [frame] instrument reads it (set and not "0": on), once. */
+bool queryParkClock() {
+  int on = g_q_park_clock.load(std::memory_order_relaxed);
+  if (on < 0) {
+    std::string v = env::getEnvVar("MADEIRA_FRAME_STATS");
+    on = (!v.empty() && v != "0") ? 1 : 0;
+    g_q_park_clock.store(on, std::memory_order_relaxed);
+  }
+  return on == 1;
+}
+
+void queryParkedNs(uint64_t ns) {
+  g_q_park_ns.fetch_add(ns, std::memory_order_relaxed);
+}
+
 void queryCompleted(uint64_t issue_to_complete_ns, uint32_t polls) {
   (void)polls;
   g_q_completions.fetch_add(1, std::memory_order_relaxed);
   g_q_latency_ns.fetch_add(issue_to_complete_ns, std::memory_order_relaxed);
   uint32_t us = (uint32_t)(issue_to_complete_ns / 1000u);
+  if (queryParkClock()) {   /* madeira-bcd d3d9-query-park-v1 */
+    unsigned b = us / 500u;
+    g_q_lat_hist[b < kQueryLatBuckets ? b : kQueryLatBuckets - 1].fetch_add(1, std::memory_order_relaxed);
+  }
   uint32_t prev = g_q_latency_max_us.load(std::memory_order_relaxed);
   while (us > prev && !g_q_latency_max_us.compare_exchange_weak(prev, us, std::memory_order_relaxed))
     ;
@@ -735,6 +873,14 @@ void dumpLastCalls(const char *why) {
     shown++;
   }
   Logger::info(str::format("[d3d9-last] end (", shown, " entries)"));
+}
+
+/* madeira-bcd: DXMT_D9_IB_RANGE. */
+void bufferRefresh(unsigned kind, uint64_t bytes) {
+  if (!g_on || kind >= kRefreshKinds)
+    return;
+  g_rf_count[kind].fetch_add(1, std::memory_order_relaxed);
+  g_rf_bytes[kind].fetch_add(bytes, std::memory_order_relaxed);
 }
 
 void lockBytes(unsigned n) {

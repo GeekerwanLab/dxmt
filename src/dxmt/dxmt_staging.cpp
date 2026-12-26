@@ -1,13 +1,71 @@
 #include "dxmt_staging.hpp"
+#include <algorithm>
 #include <cassert>
 
 namespace dxmt {
 
+namespace {
+dxmt::mutex g_staging_registry_mutex;
+std::vector<StagingResource *> g_staging_registry;
+} // namespace
+
 std::atomic<uint64_t> StagingResource::spare_bytes = {0u};
 
 StagingResource::~StagingResource() {
-  if (buffer_pool.size() > 1)
-    spare_bytes.fetch_sub((buffer_pool.size() - 1) * length, std::memory_order_relaxed);
+  {
+    std::lock_guard<dxmt::mutex> reg_lock(g_staging_registry_mutex);
+    auto it = std::find(g_staging_registry.begin(), g_staging_registry.end(), this);
+    if (it != g_staging_registry.end()) {
+      *it = g_staging_registry.back();
+      g_staging_registry.pop_back();
+    }
+  }
+  size_t live = 0;
+  for (const auto &alloc : buffer_pool) {
+    if (alloc.ptr())
+      ++live;
+  }
+  if (live > 1)
+    spare_bytes.fetch_sub((live - 1) * length, std::memory_order_relaxed);
+}
+
+uint64_t
+StagingResource::trimLocked(
+    uint64_t coherent_seq_id, uint64_t budget_bytes, opt::MemoryPressureTier pressure,
+    std::vector<Rc<BufferAllocation>> &out
+) {
+  uint64_t freed = 0;
+  while (!fifo.empty()) {
+    const uint64_t cur_spare = spare_bytes.load(std::memory_order_relaxed);
+    auto &entry = fifo.front();
+    if (!opt::ShouldShrinkStagingEntry(entry.will_free_at, coherent_seq_id, cur_spare, budget_bytes, pressure))
+      break;
+    const uint64_t id = entry.id;
+    fifo.pop();
+    if (id < buffer_pool.size() && buffer_pool[id].ptr()) {
+      out.push_back(std::move(buffer_pool[id]));
+      spare_bytes.fetch_sub(length, std::memory_order_relaxed);
+      freed += length;
+    }
+  }
+  return freed;
+}
+
+uint64_t
+StagingResource::trimAllIdle(uint64_t coherent_seq_id, uint64_t budget_bytes, opt::MemoryPressureTier pressure) {
+  if (pressure < opt::MemoryPressureTier::Warn)
+    return 0;
+  std::vector<Rc<BufferAllocation>> trimmed_release;
+  uint64_t total_freed = 0;
+  {
+    std::lock_guard<dxmt::mutex> reg_lock(g_staging_registry_mutex);
+    for (StagingResource *res : g_staging_registry) {
+      std::lock_guard<dxmt::mutex> lock(res->mutex_);
+      total_freed += res->trimLocked(coherent_seq_id, budget_bytes, pressure, trimmed_release);
+    }
+  }
+  trimmed_release.clear();
+  return total_freed;
 }
 
 bool
@@ -26,6 +84,8 @@ StagingResource::StagingResource(
   buffer_ = new Buffer(length, device);
   immediate_name_ = allocate(0);
   buffer_->rename(allocation(0));
+  std::lock_guard<dxmt::mutex> reg_lock(g_staging_registry_mutex);
+  g_staging_registry.push_back(this);
 }
 
 void
@@ -93,10 +153,24 @@ StagingResource::allocate(uint64_t coherent_seq_id) {
 #ifdef __i386__
     flags.set(BufferAllocationFlag::CpuPlaced);
 #endif
-    if (!buffer_pool.empty())
+    uint64_t reuse_slot = ~0ull;
+    for (uint64_t i = 0; i < buffer_pool.size(); ++i) {
+      if (!buffer_pool[i].ptr()) {
+        reuse_slot = i;
+        break;
+      }
+    }
+    auto fresh = buffer_->allocate(flags, "StagingResource::pool");
+    if (reuse_slot != ~0ull) {
+      buffer_pool[reuse_slot] = std::move(fresh);
       spare_bytes.fetch_add(length, std::memory_order_relaxed);
-    buffer_pool.push_back(buffer_->allocate(flags, "StagingResource::pool"));
-    ret = buffer_pool.size() - 1;
+      ret = reuse_slot;
+    } else {
+      if (!buffer_pool.empty())
+        spare_bytes.fetch_add(length, std::memory_order_relaxed);
+      buffer_pool.push_back(std::move(fresh));
+      ret = buffer_pool.size() - 1;
+    }
   }
   return ret;
 }

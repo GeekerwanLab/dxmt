@@ -243,11 +243,30 @@ resolve_cache_dir(NSString *path, bool path_is_file) {
 
 @end
 
+/* madeira-bcd: float experiments -- one cache table per MADEIRA_PS_CLAMP /
+ * MADEIRA_PRECISE_MINMAX combination; 0 (both off) keeps the old table. */
+static uint64_t madeira_cache_salt(void) {
+  static int salt = -1;
+  if (salt < 0) {
+    const char *a = getenv("MADEIRA_PS_CLAMP"), *b = getenv("MADEIRA_PRECISE_MINMAX");
+    int clamp = a ? atoi(a) : 0;
+    if (clamp < 0 || clamp > 2) clamp = 0;
+    salt = clamp * 10 + (b && b[0] == '1');
+    { static const char *const gow[] = {"MADEIRA_TGSM_SYNC", "MADEIRA_SAMPLE_L_BIAS", "MADEIRA_PRECISE_MATH",
+                                        "MADEIRA_BOUNDS_EXTRA"};   /* madeira-bcd: gow experiments */
+      for (int i = 0; i < 4; i++) {
+        const char *v = getenv(gow[i]);
+        if (v && v[0] == '1') salt += 1000 << i;
+      } }
+  }
+  return (uint64_t)salt * 1000000ull;
+}
+
 int
 _CacheReader_alloc_init(void *obj) {
   struct unixcall_cache_alloc_init *params = obj;
   NSString *path = [[NSString alloc] initWithCString:params->path.ptr encoding:NSUTF8StringEncoding];
-  params->ret_cache = (obj_handle_t)[[CacheReader alloc] initWithPath:path version:params->version];
+  params->ret_cache = (obj_handle_t)[[CacheReader alloc] initWithPath:path version:params->version + madeira_cache_salt()];
   [path release];
   return 0;
 }
@@ -267,7 +286,7 @@ int
 _CacheWriter_alloc_init(void *obj) {
   struct unixcall_cache_alloc_init *params = obj;
   NSString *path = [[NSString alloc] initWithCString:params->path.ptr encoding:NSUTF8StringEncoding];
-  params->ret_cache = (obj_handle_t)[[CacheWriter alloc] initWithPath:path version:params->version];
+  params->ret_cache = (obj_handle_t)[[CacheWriter alloc] initWithPath:path version:params->version + madeira_cache_salt()];
   [path release];
   return 0;
 }
@@ -285,8 +304,12 @@ _CacheWriter_set(void *obj) {
 
 #ifndef DXMT_NO_PRIVATE_API
 
-extern void MTLSetShaderCachePath(NSString* path);
-extern NSString* MTLGetShaderCachePath();
+/* madeira-bcd: weak shader-cache SPI (tools/patch-winemetal-cache-spi-weak.py).
+ * Metal exports these but no header declares them. Weak, a system without them
+ * still starts the app, and the cache path is reported as not set; where they
+ * exist, the calls below are the same. */
+extern void MTLSetShaderCachePath(NSString* path) __attribute__((weak_import));
+extern NSString* MTLGetShaderCachePath() __attribute__((weak_import));
 
 int
 _WMTSetMetalShaderCachePath(void *obj) {
@@ -302,6 +325,11 @@ _WMTSetMetalShaderCachePath(void *obj) {
     return 0;
   }
 #endif
+  if (!MTLSetShaderCachePath || !MTLGetShaderCachePath) {   /* madeira-bcd: weak SPI absent on this system */
+    params->ret_success = 0;
+    [path release];
+    return 0;
+  }
   MTLSetShaderCachePath(resolved_path);
   params->ret_success = [MTLGetShaderCachePath() isEqualToString:resolved_path];
   [path release];

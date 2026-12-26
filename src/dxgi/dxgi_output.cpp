@@ -141,10 +141,6 @@ class MTLDXGIOutputImpl : public MTLDXGIOutput {
 public:
   MTLDXGIOutputImpl(IMTLDXGIAdapter *adapter, HMONITOR monitor, DxgiOptions &options)
       : adapter_(adapter), monitor_(monitor), options_(options) {
-    WMTGetDisplayDescription(monitor_ == wsi::getDefaultMonitor()
-                                 ? WMTGetPrimaryDisplayId()
-                                 : WMTGetSecondaryDisplayId(),
-                             &native_desc_);
     for (uint32_t i = 0; i < DXMT_GAMMA_CP_COUNT; i++) {
       gamma_ramp_.red[i] = gamma_ramp_.green[i] = gamma_ramp_.blue[i] =
           float(i) / float(DXMT_GAMMA_CP_COUNT - 1);
@@ -601,23 +597,30 @@ public:
     pDesc->AttachedToDesktop = 1;
     pDesc->Rotation = DXGI_MODE_ROTATION_UNSPECIFIED;
     pDesc->Monitor = monitor_;
+    // Match the current output after a display change. This value is a
+    // reference-white estimate, not a device model's peak-nit rating.
+    WMTDisplayDescription display{};
+    WMTGetDisplayDescription(monitor_ == wsi::getDefaultMonitor()
+                                 ? WMTGetPrimaryDisplayId()
+                                 : WMTGetSecondaryDisplayId(), &display);
     if (options_.forceSDR) {
+      display.maximum_potential_edr_color_component_value = 1.0f;
       pDesc->BitsPerColor = 8;
       pDesc->ColorSpace = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
     } else {
       pDesc->BitsPerColor =
-          native_desc_.maximum_potential_edr_color_component_value > 1 ? 10 : 8;
+          display.maximum_potential_edr_color_component_value > 1 ? 10 : 8;
       pDesc->ColorSpace =
-          native_desc_.maximum_potential_edr_color_component_value > 1
+          display.maximum_potential_edr_color_component_value > 1
               ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
               : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
     }
-    memcpy(pDesc->RedPrimary, native_desc_.red_primaries, 8);
-    memcpy(pDesc->GreenPrimary, native_desc_.green_primaries, 8);
-    memcpy(pDesc->BluePrimary, native_desc_.blue_primaries, 8);
-    memcpy(pDesc->WhitePoint, native_desc_.white_points, 8);
+    memcpy(pDesc->RedPrimary, display.red_primaries, 8);
+    memcpy(pDesc->GreenPrimary, display.green_primaries, 8);
+    memcpy(pDesc->BluePrimary, display.blue_primaries, 8);
+    memcpy(pDesc->WhitePoint, display.white_points, 8);
     pDesc->MinLuminance = 0.0f;
-    pDesc->MaxLuminance = native_desc_.maximum_potential_edr_color_component_value * 100.0f;
+    pDesc->MaxLuminance = display.maximum_potential_edr_color_component_value * 100.0f;
     pDesc->MaxFullFrameLuminance = pDesc->MaxLuminance;
     return S_OK;
   }
@@ -648,7 +651,6 @@ public:
 private:
   Com<IMTLDXGIAdapter> adapter_ = nullptr;
   HMONITOR monitor_ = nullptr;
-  WMTDisplayDescription native_desc_;
   DxgiOptions &options_;
   DXMTGammaRamp gamma_ramp_;
 };

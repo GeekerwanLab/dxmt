@@ -5,9 +5,9 @@
 using namespace metal;
 
 [[kernel]] void clear_texture_1d_uint(
-    texture1d<uint, access::read_write> tex [[texture(0)]],
+    texture1d<uint, access::write> tex [[texture(0)]],
     constant uint4& value [[buffer(1)]],
-    ushort pos [[thread_position_in_grid]]
+    uint pos [[thread_position_in_grid]]
 ) {
   uint width = tex.get_width();
   if(width > pos) {
@@ -16,9 +16,9 @@ using namespace metal;
 }
 
 [[kernel]] void clear_texture_1d_array_uint(
-    texture1d_array<uint, access::read_write> tex [[texture(0)]],
+    texture1d_array<uint, access::write> tex [[texture(0)]],
     constant uint4& value [[buffer(1)]],
-    ushort2 pos [[thread_position_in_grid]]
+    uint2 pos [[thread_position_in_grid]]
 ) {
   uint width = tex.get_width();
   uint array_len = tex.get_array_size();
@@ -28,9 +28,9 @@ using namespace metal;
 }
 
 [[kernel]] void clear_texture_2d_uint(
-    texture2d<uint, access::read_write> tex [[texture(0)]],
+    texture2d<uint, access::write> tex [[texture(0)]],
     constant uint4& value [[buffer(1)]],
-    ushort2 pos [[thread_position_in_grid]]
+    uint2 pos [[thread_position_in_grid]]
 ) {
   uint width = tex.get_width();
   uint height = tex.get_height();
@@ -40,9 +40,9 @@ using namespace metal;
 }
 
 [[kernel]] void clear_texture_2d_array_uint(
-    texture2d_array<uint, access::read_write> tex [[texture(0)]],
+    texture2d_array<uint, access::write> tex [[texture(0)]],
     constant uint4& value [[buffer(1)]],
-    ushort3 pos [[thread_position_in_grid]]
+    uint3 pos [[thread_position_in_grid]]
 ) {
   uint width = tex.get_width();
   uint height = tex.get_height();
@@ -53,9 +53,9 @@ using namespace metal;
 }
 
 [[kernel]] void clear_texture_3d_uint(
-    texture3d<uint, access::read_write> tex [[texture(0)]],
+    texture3d<uint, access::write> tex [[texture(0)]],
     constant uint4& value [[buffer(1)]],
-    ushort3 pos [[thread_position_in_grid]]
+    uint3 pos [[thread_position_in_grid]]
 ) {
   uint width = tex.get_width();
   uint height = tex.get_height();
@@ -72,7 +72,7 @@ struct DXMTClearTextureBufferUInt {
 };
 
 [[kernel]] void clear_texture_buffer_uint(
-    texture_buffer<uint, access::read_write> tex [[texture(0)]],
+    texture_buffer<uint, access::write> tex [[texture(0)]],
     constant DXMTClearTextureBufferUInt& args [[buffer(1)]],
     uint pos [[thread_position_in_grid]]
 ) {
@@ -89,15 +89,29 @@ struct DXMTClearTextureBufferUInt {
     constant uint4& value [[buffer(1)]],
     uint pos [[thread_position_in_grid]]
 ) {
-  if(pos < size) {
-    tex[pos] = value.x;
+  uint q = size >> 2;
+  if (pos < q) {
+    device uint* dst = tex + (size_t(pos) << 2);
+    if ((reinterpret_cast<ulong>(dst) & 15ul) == 0ul) {
+      *reinterpret_cast<device uint4*>(dst) = uint4(value.x);
+    } else {
+      dst[0] = value.x;
+      dst[1] = value.x;
+      dst[2] = value.x;
+      dst[3] = value.x;
+    }
+  } else if (pos == q) {
+    uint base = q << 2;
+    for (uint i = base; i < size; ++i) {
+      tex[i] = value.x;
+    }
   }
 }
 
 [[kernel]] void clear_texture_1d_float(
-    texture1d<float, access::read_write> tex [[texture(0)]],
+    texture1d<float, access::write> tex [[texture(0)]],
     constant float4& value [[buffer(1)]],
-    ushort pos [[thread_position_in_grid]]
+    uint pos [[thread_position_in_grid]]
 ) {
   uint width = tex.get_width();
   if(width > pos) {
@@ -106,9 +120,9 @@ struct DXMTClearTextureBufferUInt {
 }
 
 [[kernel]] void clear_texture_1d_array_float(
-    texture1d_array<float, access::read_write> tex [[texture(0)]],
+    texture1d_array<float, access::write> tex [[texture(0)]],
     constant float4& value [[buffer(1)]],
-    ushort2 pos [[thread_position_in_grid]]
+    uint2 pos [[thread_position_in_grid]]
 ) {
   uint width = tex.get_width();
   uint array_len = tex.get_array_size();
@@ -118,9 +132,9 @@ struct DXMTClearTextureBufferUInt {
 }
 
 [[kernel]] void clear_texture_2d_float(
-    texture2d<float, access::read_write> tex [[texture(0)]],
+    texture2d<float, access::write> tex [[texture(0)]],
     constant float4& value [[buffer(1)]],
-    ushort2 pos [[thread_position_in_grid]]
+    uint2 pos [[thread_position_in_grid]]
 ) {
   uint width = tex.get_width();
   uint height = tex.get_height();
@@ -130,9 +144,9 @@ struct DXMTClearTextureBufferUInt {
 }
 
 [[kernel]] void clear_texture_2d_array_float(
-    texture2d_array<float, access::read_write> tex [[texture(0)]],
+    texture2d_array<float, access::write> tex [[texture(0)]],
     constant float4& value [[buffer(1)]],
-    ushort3 pos [[thread_position_in_grid]]
+    uint3 pos [[thread_position_in_grid]]
 ) {
   uint width = tex.get_width();
   uint height = tex.get_height();
@@ -143,9 +157,9 @@ struct DXMTClearTextureBufferUInt {
 }
 
 [[kernel]] void clear_texture_3d_float(
-    texture3d<float, access::read_write> tex [[texture(0)]],
+    texture3d<float, access::write> tex [[texture(0)]],
     constant float4& value [[buffer(1)]],
-    ushort3 pos [[thread_position_in_grid]]
+    uint3 pos [[thread_position_in_grid]]
 ) {
   uint width = tex.get_width();
   uint height = tex.get_height();
@@ -162,7 +176,7 @@ struct DXMTClearTextureBufferFloat {
 };
 
 [[kernel]] void clear_texture_buffer_float(
-    texture_buffer<float, access::read_write> tex [[texture(0)]],
+    texture_buffer<float, access::write> tex [[texture(0)]],
     constant DXMTClearTextureBufferFloat& args [[buffer(1)]],
     uint pos [[thread_position_in_grid]]
 ) {
@@ -320,21 +334,23 @@ constant constexpr float PQ_C2 = 18.8515625;
 constant constexpr float PQ_C3 = 18.6875;
 
 float linear_to_pq(float linear) {
-  linear = linear / 10000;
-  return pow((PQ_C1 + PQ_C2 * pow(abs(linear), PQ_M1)) / (1.0f + PQ_C3 * pow(abs(linear), PQ_M1)), PQ_M2);
+  float lm1 = pow(abs(linear * (1.0f / 10000.0f)), PQ_M1);
+  return pow((PQ_C1 + PQ_C2 * lm1) / (1.0f + PQ_C3 * lm1), PQ_M2);
 }
 
 float3 linear_to_pq(float3 linear) {
-  linear = linear / 10000;
-  return pow((PQ_C1 + PQ_C2 * pow(abs(linear), PQ_M1)) / (1.0f + PQ_C3 * pow(abs(linear), PQ_M1)), PQ_M2);
+  float3 lm1 = pow(abs(linear * (1.0f / 10000.0f)), PQ_M1);
+  return pow((PQ_C1 + PQ_C2 * lm1) / (1.0f + PQ_C3 * lm1), PQ_M2);
 }
 
 float pq_to_linear(float norm) {
-  return 10000 * pow(abs(max(pow(norm, 1.0 / PQ_M2) -PQ_C1, 0.0f) / (PQ_C2 - PQ_C3 * pow(abs(norm), 1.0f / PQ_M2))), 1.0f / PQ_M1 );
+  float np = pow(abs(norm), 1.0f / PQ_M2);
+  return 10000.0f * pow(abs(max(np - PQ_C1, 0.0f) / (PQ_C2 - PQ_C3 * np)), 1.0f / PQ_M1);
 }
 
 float3 pq_to_linear(float3 norm) {
-  return 10000 * pow(abs(max(pow(norm, 1.0 / PQ_M2) -PQ_C1, 0.0f) / (PQ_C2 - PQ_C3 * pow(abs(norm), 1.0f / PQ_M2))), 1.0f / PQ_M1 );
+  float3 np = pow(abs(norm), 1.0f / PQ_M2);
+  return 10000.0f * pow(abs(max(np - PQ_C1, 0.0f) / (PQ_C2 - PQ_C3 * np)), 1.0f / PQ_M1);
 }
 
 // See BT.2408 Annex 5
@@ -465,16 +481,20 @@ struct DXMTTSDispatchMarshal {
 
     device DXMTDispatchArguments& output = task.dispatch_arguments_out;
 
-    uint patch_count_per_instance = task.draw_arguments.x / (uint)task.control_point_count;
-    uint x = (patch_count_per_instance - 1) / task.patch_per_group + 1;
-    if ((task.draw_arguments.x * task.draw_arguments.y) == 0 ||
-        x * task.draw_arguments.y > task.max_object_threadgroups) {
+    uint count = task.draw_arguments.x;
+    uint instances = task.draw_arguments.y;
+    uint patch_count_per_instance = (task.control_point_count != 0) ? (count / (uint)task.control_point_count) : 0u;
+    uint x = (patch_count_per_instance == 0u || task.patch_per_group == 0)
+                 ? 0u
+                 : ((patch_count_per_instance - 1u) / (uint)task.patch_per_group + 1u);
+    if (count == 0u || instances == 0u || x == 0u ||
+        ulong(x) * ulong(instances) > task.max_object_threadgroups) {
       output.x = 0;
       output.y = 0;
       output.z = 0;
     } else {
       output.x = x;
-      output.y = task.draw_arguments.y;
+      output.y = instances;
       output.z = 1;
     }
 
@@ -501,15 +521,19 @@ struct DXMTGSDispatchMarshal {
 
     device DXMTDispatchArguments& output = task.dispatch_arguments_out;
 
-    uint x = (task.draw_arguments.x - 1) / task.vertex_count_per_warp + 1;
-    if ((task.draw_arguments.x * task.draw_arguments.y) == 0 ||
-        x * task.draw_arguments.y > task.max_object_threadgroups) {
+    uint count = task.draw_arguments.x;
+    uint instances = task.draw_arguments.y;
+    uint x = (count == 0u || task.vertex_count_per_warp == 0u)
+                 ? 0u
+                 : ((count - 1u) / task.vertex_count_per_warp + 1u);
+    if (count == 0u || instances == 0u || x == 0u ||
+        ulong(x) * ulong(instances) > task.max_object_threadgroups) {
       output.x = 0;
       output.y = 0;
       output.z = 0;
     } else {
       output.x = x;
-      output.y = task.draw_arguments.y;
+      output.y = instances;
       output.z = 1;
     }
 
@@ -570,16 +594,20 @@ struct linear_texture_desc {
   texture2d<uint, access::read> tex_stencil [[texture(1)]],
   device char* buffer [[buffer(0)]],
   constant linear_texture_desc& desc [[buffer(1)]],
-  ushort2 pos [[thread_position_in_grid]]
+  uint2 pos [[thread_position_in_grid]]
 ) {
   uint width = tex_depth.get_width();
   uint height = tex_depth.get_height();
-  uint buffer_offset = pos.x * sizeof(packed_d32s8x24) 
-                        + pos.y * desc.bytes_per_row;
   if (width > pos.x && height > pos.y) {
-    auto dst = reinterpret_cast<device packed_d32s8x24 *>(buffer + buffer_offset);
-    dst->depth = tex_depth.read(pos).x;
-    dst->stencil = tex_stencil.read(pos).y;
+    size_t buffer_offset = size_t(pos.x) * sizeof(packed_d32s8x24)
+                         + size_t(pos.y) * size_t(desc.bytes_per_row);
+    packed_d32s8x24 tmp;
+    tmp.depth = tex_depth.read(pos).x;
+    tmp.stencil = uchar(tex_stencil.read(pos).x);
+    tmp.unused[0] = 0;
+    tmp.unused[1] = 0;
+    tmp.unused[2] = 0;
+    *reinterpret_cast<device packed_d32s8x24 *>(buffer + buffer_offset) = tmp;
   }
 }
 
@@ -588,17 +616,17 @@ struct linear_texture_desc {
   texture2d<uint, access::read> tex_stencil [[texture(1)]],
   device char* buffer [[buffer(0)]],
   constant linear_texture_desc& desc [[buffer(1)]],
-  ushort2 pos [[thread_position_in_grid]]
+  uint2 pos [[thread_position_in_grid]]
 ) {
   uint width = tex_depth.get_width();
   uint height = tex_depth.get_height();
-  uint buffer_offset = pos.x * sizeof(uint) 
-                        + pos.y * desc.bytes_per_row;
   if (width > pos.x && height > pos.y) {
+    size_t buffer_offset = size_t(pos.x) * sizeof(uint)
+                         + size_t(pos.y) * size_t(desc.bytes_per_row);
     auto dst = reinterpret_cast<device uint *>(buffer + buffer_offset);
     float depth = tex_depth.read(pos).x;
-    uint stencil = tex_stencil.read(pos).y;
-    *dst = (uint(0xffffff * clamp(depth, 0.0, 1.0)) & 0xffffff) | (stencil << 24);
+    uint stencil = tex_stencil.read(pos).x;
+    *dst = (uint(0xffffff * clamp(depth, 0.0f, 1.0f)) & 0xffffff) | (stencil << 24);
   }
 }
 
@@ -662,12 +690,64 @@ struct DXMTClearUintMetadata {
   tex.write(meta.value, meta.offset.x + pos);
 }
 
+[[kernel]] void cs_clear_buffer_float_scalar(
+    device float* buffer [[buffer(0)]],
+    constant DXMTClearFloatMetadata& meta [[buffer(1)]],
+    uint pos [[thread_position_in_grid]]
+) {
+  if (pos < meta.size.x) {
+    buffer[meta.offset.x + pos] = meta.value.x;
+  }
+}
+
 [[kernel]] void cs_clear_buffer_float(
     device float* buffer [[buffer(0)]],
     constant DXMTClearFloatMetadata& meta [[buffer(1)]],
     uint pos [[thread_position_in_grid]]
 ) {
-  buffer[meta.offset.x + pos] = meta.value.x;
+  uint size = meta.size.x;
+  if (size == 0u) {
+    return;
+  }
+  uint bits = as_type<uint>(meta.value.x);
+  device uint* base = reinterpret_cast<device uint*>(buffer + size_t(meta.offset.x));
+  ulong addr = reinterpret_cast<ulong>(base);
+  if ((addr & 3ul) == 0ul) {
+    uint raw_lead = (4u - uint((addr >> 2) & 3ul)) & 3u;
+    uint lead = (raw_lead < size) ? raw_lead : size;
+    uint rem = size - lead;
+    uint q = rem >> 2;
+    if (pos == 0u) {
+      for (uint i = 0u; i < lead; ++i) {
+        base[i] = bits;
+      }
+    }
+    if (pos < q) {
+      *reinterpret_cast<device uint4*>(base + lead + (size_t(pos) << 2)) = uint4(bits);
+    } else if (pos == q) {
+      uint tail_start = lead + (q << 2);
+      for (uint i = tail_start; i < size; ++i) {
+        base[i] = bits;
+      }
+    }
+    return;
+  }
+  uint base_idx = pos << 2;
+  uint end_idx = (base_idx + 4u < size) ? (base_idx + 4u) : size;
+  device float* fbase = buffer + size_t(meta.offset.x);
+  for (uint i = base_idx; i < end_idx; ++i) {
+    fbase[i] = meta.value.x;
+  }
+}
+
+[[kernel]] void cs_clear_buffer_uint_scalar(
+    device uint* buffer [[buffer(0)]],
+    constant DXMTClearUintMetadata& meta [[buffer(1)]],
+    uint pos [[thread_position_in_grid]]
+) {
+  if (pos < meta.size.x) {
+    buffer[meta.offset.x + pos] = meta.value.x;
+  }
 }
 
 [[kernel]] void cs_clear_buffer_uint(
@@ -675,7 +755,37 @@ struct DXMTClearUintMetadata {
     constant DXMTClearUintMetadata& meta [[buffer(1)]],
     uint pos [[thread_position_in_grid]]
 ) {
-  buffer[meta.offset.x + pos] = meta.value.x;
+  uint size = meta.size.x;
+  if (size == 0u) {
+    return;
+  }
+  device uint* base = buffer + size_t(meta.offset.x);
+  ulong addr = reinterpret_cast<ulong>(base);
+  if ((addr & 3ul) == 0ul) {
+    uint raw_lead = (4u - uint((addr >> 2) & 3ul)) & 3u;
+    uint lead = (raw_lead < size) ? raw_lead : size;
+    uint rem = size - lead;
+    uint q = rem >> 2;
+    if (pos == 0u) {
+      for (uint i = 0u; i < lead; ++i) {
+        base[i] = meta.value.x;
+      }
+    }
+    if (pos < q) {
+      *reinterpret_cast<device uint4*>(base + lead + (size_t(pos) << 2)) = uint4(meta.value.x);
+    } else if (pos == q) {
+      uint tail_start = lead + (q << 2);
+      for (uint i = tail_start; i < size; ++i) {
+        base[i] = meta.value.x;
+      }
+    }
+    return;
+  }
+  uint base_idx = pos << 2;
+  uint end_idx = (base_idx + 4u < size) ? (base_idx + 4u) : size;
+  for (uint i = base_idx; i < end_idx; ++i) {
+    base[i] = meta.value.x;
+  }
 }
 
 [[kernel]] void cs_downscale_dilated_mv(

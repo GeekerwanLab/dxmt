@@ -1,6 +1,7 @@
 #include "dxmt_buffer.hpp"
 #include "dxmt_format.hpp"
 #include "thread.hpp"
+#include "util_env.hpp"
 #include "util_likely.hpp"
 #include "util_math.hpp"
 #include "wsi_platform.hpp"
@@ -11,6 +12,23 @@
 namespace dxmt {
 
 std::atomic_uint64_t global_buffer_seq = {0};
+
+bool
+BufferAllocation::IsRemoteMetalActive() noexcept {
+  static const bool remote = !env::getEnvVar("DXMT_REMOTE_METAL").empty();
+  return remote;
+}
+
+bool
+BufferAllocation::DirectSharedBufferUpdateEnabled() noexcept {
+  static const bool enabled = [] {
+    const std::string v = env::getEnvVar("DXMT_OPT_DIRECT_BUFFER_UPDATE");
+    if (v == "0" || v == "false" || v == "off")
+      return false;
+    return true;
+  }();
+  return enabled;
+}
 
 BufferAllocation::BufferAllocation(WMT::Device device, const WMTBufferInfo &info, Flags<BufferAllocationFlag> flags) :
     info_(info),

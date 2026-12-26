@@ -1,6 +1,8 @@
+#include <atomic>
 #include "d3d11_device.hpp"
 #include "d3d11_private.h"
 #include "dxmt_format.hpp"
+#include "dxmt_opt_policy.hpp"
 #include "d3d11_resource.hpp"
 #include "d3d11_1.h"
 #include "util_math.hpp"
@@ -307,6 +309,16 @@ CreateMTLTextureDescriptorInternal(
   if (Width == 0 || Height == 0 || Depth == 0 || ArraySize == 0 || SampleCount == 0)
     return E_INVALIDARG;
 
+  // Modified by BCD (2026-12-02, internal DXMT texture bounds)
+  if (Dimension == D3D11_RESOURCE_DIMENSION_TEXTURE2D &&
+      (Width > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION || Height > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
+       ArraySize > D3D11_REQ_TEXTURE2D_ARRAY_AXIS_DIMENSION)) {
+    static std::atomic<unsigned> refused{0};
+    if (++refused <= 8)
+      WARN("[dxmt-tex-limit] internal 2D texture refused ", Width, "x", Height, " array=", ArraySize);
+    return E_INVALIDARG;
+  }
+
   MTL_DXGI_FORMAT_DESC metal_format;
   if (FAILED(MTLQueryDXGIFormat(pDevice->GetMTLDevice(), Format, metal_format))) {
     ERR("CreateMTLTextureDescriptorInternal: creating a texture of invalid "
@@ -370,20 +382,29 @@ CreateMTLTextureDescriptorInternal(
   }
 
   if (metal_format.Flag & MTL_DXGI_FORMAT_TYPELESS) {
-    /* Playport: pixelFormatView turns off Apple's lossless framebuffer
-     * compression (GPU family 5 and later), and Unity makes its render
-     * textures TYPELESS, so every full-screen pass paid uncompressed
+    /* Playport / GLaDiOS: pixelFormatView turns off Apple's lossless
+     * framebuffer compression (GPU family 5 and later), and Unity makes its
+     * render textures TYPELESS, so every full-screen pass paid uncompressed
      * bandwidth. Metal needs the flag only for a view that changes the
      * component layout; a colour typeless family keeps the layout (UNORM,
      * SNORM, UINT, SINT, and sRGB, which needs no flag). Depth/stencil
      * (plane views) and block-compressed formats keep it.
-     * DXMT_TYPELESS_COMPRESSION=1 opts in; DXMT_TYPELESS_PFV=1 restores
-     * the flag on every typeless format. */
-    static const bool compression = env::getEnvVar("DXMT_TYPELESS_COMPRESSION") == "1";
+     * Default ON (DXMT_TYPELESS_COMPRESSION=0 disables); DXMT_TYPELESS_PFV=1
+     * restores the flag on every typeless format. */
+    static const bool compression = [] {
+      const std::string v = env::getEnvVar("DXMT_TYPELESS_COMPRESSION");
+      if (v == "0" || v == "false" || v == "off")
+        return false;
+      if (v == "1" || v == "true" || v == "on")
+        return true;
+      return opt::DefaultTypelessCompressionEnabled();
+    }();
     static const bool always_pfv = env::getEnvVar("DXMT_TYPELESS_PFV") == "1";
-    if (!compression || always_pfv ||
-        (metal_format.Flag & (MTL_DXGI_FORMAT_DEPTH_PLANER | MTL_DXGI_FORMAT_STENCIL_PLANER |
-                              MTL_DXGI_FORMAT_BC)))
+    if (!opt::ShouldDropTypelessPfv(
+            compression, always_pfv,
+            (metal_format.Flag & (MTL_DXGI_FORMAT_DEPTH_PLANER | MTL_DXGI_FORMAT_STENCIL_PLANER)) != 0,
+            (metal_format.Flag & MTL_DXGI_FORMAT_BC) != 0
+        ))
       metal_usage |= WMTTextureUsagePixelFormatView;
   }
 

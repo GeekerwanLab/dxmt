@@ -6,6 +6,7 @@
 #include "d3d11_context_impl.cpp"
 #include "dxmt_context.hpp"
 #include "dxmt_staging.hpp"
+#include <cstdlib>
 
 namespace dxmt {
 struct ContextInternalState {
@@ -53,6 +54,39 @@ ImmediateContextBase::AllocateStagingBuffer(size_t size, size_t alignment) {
 }
 
 template <>
+std::tuple<WMT::Buffer, uint64_t, void *>
+ImmediateContextBase::AllocateStagingBufferMapped(size_t size, size_t alignment) {
+  return ctx_state.cmd_queue.AllocateStagingBufferMapped(size, alignment);
+}
+
+template <>
+bool
+ImmediateContextBase::UpdateDynamicBufferFast(
+    Rc<DynamicBuffer> &dynamic, UINT bind_flag, uint32_t copy_offset, const void *pSrcData, uint32_t copy_len,
+    bool discard
+) {
+  if (discard) {
+    MarkDynamicBufferDirty(dynamic->buffer, bind_flag);
+    const uint64_t current_seq_id = ctx_state.cmd_queue.CurrentSeqId();
+    const uint64_t coherent_seq_id = ctx_state.cmd_queue.CoherentSeqId();
+    if (auto next_sub = dynamic->nextSuballocation()) {
+      EmitST([allocation = dynamic->immediateName(), next_sub](ArgumentEncodingContext &enc) mutable {
+        allocation->useSuballocation(next_sub);
+      });
+    } else {
+      dynamic->updateImmediateName(current_seq_id, dynamic->allocate(coherent_seq_id), 0, false);
+      EmitST([allocation = dynamic->immediateName(),
+              buffer = Rc(dynamic->buffer)](ArgumentEncodingContext &enc) mutable {
+        allocation->useSuballocation(0);
+        auto _ = buffer->rename(forward_rc(allocation));
+      });
+    }
+  }
+  dynamic->immediateName()->updateContents(copy_offset, pSrcData, copy_len, dynamic->immediateSuballocation());
+  return true;
+}
+
+template <>
 void
 ImmediateContextBase::UseCopyDestination(Rc<StagingResource> &staging) {
   staging->useCopyDestination(ctx_state.cmd_queue.CurrentSeqId());
@@ -78,9 +112,26 @@ public:
       ctx_state({cmd_queue}),
       d3dmt_(this, mutex) {
         ignore_map_flag_no_wait_ = Config::getInstance().getOption<bool>("d3d11.ignoreMapFlagNoWait", false);
-        /* ml1246: 0 = never rename a staging resource that would need a fresh buffer */
-        staging_rename_budget_ =
-            uint64_t(std::max(0, Config::getInstance().getOption<int>("d3d11.stagingRenameBudgetMB", 256))) << 20;
+        /* ml1246 / GLaDiOS: 0 = never rename a staging resource that would need
+         * a fresh buffer. On iOS, default adapts by ring memory tier (128 MB High
+         * / 64 MB Medium & Low); explicit config or DXMT_STAGING_RENAME_BUDGET_MB
+         * overrides. */
+        {
+          constexpr bool is_ios =
+#ifdef DXMT_IOS
+              true;
+#else
+              false;
+#endif
+          int override_mb = Config::getInstance().getOption<int>("d3d11.stagingRenameBudgetMB", -1);
+          const std::string env_budget = env::getEnvVar("DXMT_STAGING_RENAME_BUDGET_MB");
+          if (!env_budget.empty())
+            override_mb = static_cast<int>(std::max<long>(0, std::strtol(env_budget.c_str(), nullptr, 0)));
+          staging_rename_budget_override_mb_ = override_mb;
+          staging_rename_budget_ =
+              uint64_t(opt::EffectiveStagingRenameBudgetMB(is_ios, madeiraCurrentRingMemoryTier(), override_mb)) << 20;
+          CommandQueue::SetStagingBudgetBytes(staging_rename_budget_);
+        }
       }
 
   HRESULT
@@ -155,19 +206,7 @@ public:
       case D3D11_MAP_READ_WRITE:
         return E_INVALIDARG;
       case D3D11_MAP_WRITE_DISCARD: {
-        if (bind_flag & D3D11_BIND_VERTEX_BUFFER) {
-          state_.InputAssembler.VertexBuffers.set_dirty();
-        }
-        if (bind_flag & D3D11_BIND_CONSTANT_BUFFER) {
-          for (auto &stage : state_.ShaderStages) {
-            stage.ConstantBuffers.set_dirty();
-          }
-        }
-        if (bind_flag & D3D11_BIND_SHADER_RESOURCE) {
-          for (auto &stage : state_.ShaderStages) {
-            stage.SRVs.set_dirty();
-          }
-        }
+        MarkDynamicBufferDirty(dynamic->buffer, bind_flag);
 
         pMappedResource->pData = MapDynamicBuffer(dynamic, current_seq_id, coherent_seq_id);
         pMappedResource->RowPitch = buffer_length;
@@ -191,9 +230,8 @@ public:
       case D3D11_MAP_WRITE_NO_OVERWRITE:
         return E_INVALIDARG;
       case D3D11_MAP_WRITE_DISCARD: {
-        for (auto &stage : state_.ShaderStages) {
-          stage.SRVs.set_dirty();
-        }
+        auto tex = GetTexture(pResource);
+        MarkDynamicTextureDirty(tex.ptr());
 
         pMappedResource->pData = MapDynamicBuffer(dynamic, current_seq_id, coherent_seq_id);
         pMappedResource->RowPitch = row_pitch;
@@ -210,9 +248,7 @@ public:
       case D3D11_MAP_READ_WRITE:
         return E_INVALIDARG;
       case D3D11_MAP_WRITE_DISCARD: {
-        for (auto &stage : state_.ShaderStages) {
-          stage.SRVs.set_dirty();
-        }
+        MarkDynamicTextureDirty(dynamic->texture);
 
         dynamic->updateImmediateName(current_seq_id, dynamic->allocate(coherent_seq_id), false);
         EmitST([allocation = dynamic->immediateName(),
@@ -245,16 +281,28 @@ public:
         auto result = staging->tryMap(coherent_seq_id, MapType & D3D11_MAP_READ, MapType & D3D11_MAP_WRITE);
         if (result == StagingMapResult::Mapped)
           return E_FAIL;
+        constexpr bool is_ios_budget =
+#ifdef DXMT_IOS
+            true;
+#else
+            false;
+#endif
+        const uint64_t effective_budget =
+            staging_rename_budget_override_mb_ >= 0
+                ? staging_rename_budget_
+                : (uint64_t(opt::EffectiveStagingRenameBudgetMB(
+                       is_ios_budget, madeiraCurrentRingMemoryTier(), -1)) << 20);
+        CommandQueue::SetStagingBudgetBytes(effective_budget);
         bool rename_refused = false;
         if (result == StagingMapResult::Renamable && !staging->canRenameWithoutGrowth(coherent_seq_id) &&
-            StagingResource::spare_bytes.load(std::memory_order_relaxed) + staging->length > staging_rename_budget_) {
+            StagingResource::spare_bytes.load(std::memory_order_relaxed) + staging->length > effective_budget) {
           /* ml1246: over budget -- wait for the GPU instead of growing (see dxmt_staging.hpp) */
           result = StagingMapResult(staging->gpuBusyDistance(coherent_seq_id));
           rename_refused = true;
           if (++staging_rename_refusals_ <= 8 || (staging_rename_refusals_ & 255) == 0)
             ERR("[staging] ml1246 rename refused #", staging_rename_refusals_, ": ", staging->length >> 10,
                 "KB resource, spare ", StagingResource::spare_bytes.load(std::memory_order_relaxed) >> 20,
-                "MB of ", staging_rename_budget_ >> 20, "MB budget -- waiting ", uint64_t(result),
+                "MB of ", effective_budget >> 20, "MB budget -- waiting ", uint64_t(result),
                 " seq for the GPU", (MapFlags & D3D11_MAP_FLAG_DO_NOT_WAIT) ? " (DO_NOT_WAIT: busy)" : "");
         }
         if (result == StagingMapResult::Renamable) {
@@ -352,6 +400,8 @@ public:
     ((ID3D11Query *)pAsync)->GetDesc(&desc);
     switch (desc.Query) {
     case D3D11_QUERY_TIMESTAMP_DISJOINT:
+      static_cast<MTLD3D11EventQuery *>(pAsync)->SetDisjointBeginChunk(cmd_queue.CurrentSeqId());
+      break;
     case D3D11_QUERY_TIMESTAMP:
     case D3D11_QUERY_EVENT:
       break;
@@ -386,9 +436,12 @@ public:
     case D3D11_QUERY_TIMESTAMP:
     case D3D11_QUERY_TIMESTAMP_DISJOINT:
     case D3D11_QUERY_EVENT: {
-      if (ctx_state.has_dirty_op_since_last_event) {
+      auto *event_query = static_cast<MTLD3D11EventQuery *>(pAsync);
+      const bool had_dirty = ctx_state.has_dirty_op_since_last_event;
+      const uint64_t cur_chunk = cmd_queue.CurrentSeqId();
+      if (had_dirty) {
         auto event_id = cmd_queue.GetNextEventSeqId();
-        static_cast<MTLD3D11EventQuery *>(pAsync)->Issue(event_id);
+        event_query->Issue(event_id);
         InvalidateCurrentPass(true);
         EmitOP([event_id](ArgumentEncodingContext &enc) mutable {
           enc.signalEvent(event_id);
@@ -396,7 +449,17 @@ public:
         promote_flush = true;
         ctx_state.has_dirty_op_since_last_event = false;
       } else {
-        static_cast<MTLD3D11EventQuery *>(pAsync)->Issue(cmd_queue.GetCurrentEventSeqId());
+        event_query->Issue(cmd_queue.GetCurrentEventSeqId());
+      }
+      /* madeira-bcd d11-query-park-v1: the signal (this one, or the earlier one it reuses) may still be in the chunk being recorded;
+       * GetData parks only once that chunk is out. */
+      event_query->SetIssueChunk(cur_chunk);
+      if (desc.Query == D3D11_QUERY_TIMESTAMP) {
+        event_query->SetTimestampSample(
+            cur_chunk,
+            had_dirty ? opt::TimestampSamplePoint::End : opt::TimestampSamplePoint::Start,
+            had_dirty
+        );
       }
       break;
     }
@@ -418,6 +481,122 @@ public:
       ERR("Unknown query type ", desc.Query);
       break;
     }
+  }
+
+  /* madeira-bcd d11-query-stuck-v1 (round 624, agent D2 S11; WRC 9 JDJ8KE/WV1P7T; tools/patch-dxmt-d11-query-stuck.py): see that script.
+   * A thread's probe of the event-class query it polls: [query-stuck] after 1.5 s of S_FALSE (then every 10 s, 6 lines a process), and
+   * with DXMT_QUERY_TS_WATCHDOG=1 a TIMESTAMP or TIMESTAMP_DISJOINT query pending 2 s is answered as complete until it is issued again.
+   * The clock is read once in 65536 polls of one query; hr is changed only by the watchdog. */
+  void
+  madeiraQueryProbe(ID3D11Asynchronous *query, D3D11_QUERY type, HRESULT &hr) {
+    struct Probe {
+      const void *query;
+      uint64_t want, t0_ns, polls, next_ms;
+      bool forced;
+    };
+    static thread_local Probe probe = {};
+    static std::atomic<uint32_t> stuck_said{0}, forced_said{0};
+    static const bool watchdog = [] {
+      const char *v = std::getenv("DXMT_QUERY_TS_WATCHDOG");
+      bool on = v && v[0] == '1' && !v[1];
+      if (on)
+        WARN("[query-watchdog] madeira-bcd on: a timestamp query pending 2 s is answered as complete (DXMT_QUERY_TS_WATCHDOG)");
+      return on;
+    }();
+    if (hr == S_OK) {
+      if (probe.query == query)
+        probe.query = nullptr;
+      return;
+    }
+    if (hr != S_FALSE)
+      return;
+    const uint64_t want = static_cast<MTLD3D11EventQuery *>(query)->ShouldBeSignaledAt();
+    auto now_ns = [] {
+      return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
+          .count();
+    };
+    if (probe.query != query || probe.want != want)
+      probe = Probe{query, want, now_ns(), 0, 1500, false};
+    if (probe.forced) {
+      hr = S_OK;
+      return;
+    }
+    const bool parked = madeiraParkedPollTaken();   /* madeira-bcd d11-query-park-v1: a poll that parked and stayed pending reads the clock */
+    if (++probe.polls % 65536 && !parked)
+      return;
+    const uint64_t ms = (now_ns() - probe.t0_ns) / 1000000;
+    if (ms >= probe.next_ms) {
+      probe.next_ms = ms + 10000;
+      if (stuck_said.fetch_add(1, std::memory_order_relaxed) < 6)
+        WARN("[query-stuck] madeira-bcd query=", query, " type=", (unsigned)type, " polls=", probe.polls, " for ", ms,
+             " ms | want=", want, " signaled=", cmd_queue.SignaledEventSeqId(), " cur_event=", cmd_queue.GetCurrentEventSeqId(),
+             " cur_seq=", cmd_queue.CurrentSeqId(), " coherent=", cmd_queue.CoherentSeqId(),
+             " | dirty=", (int)ctx_state.has_dirty_op_since_last_event, " promote=", (int)promote_flush);
+    }
+    if (watchdog && (type == D3D11_QUERY_TIMESTAMP || type == D3D11_QUERY_TIMESTAMP_DISJOINT) && ms >= 2000) {
+      probe.forced = true;
+      hr = S_OK;
+      if (forced_said.fetch_add(1, std::memory_order_relaxed) < 6)
+        WARN("[query-watchdog] madeira-bcd query=", query, " type=", (unsigned)type, " pending ", ms, " ms (want=", want,
+             " signaled=", cmd_queue.SignaledEventSeqId(), ") is answered as complete; its data is DXMT's own (0, 1 GHz)");
+    }
+  }
+
+  /* madeira-bcd d11-query-park-v1 (tools/patch-dxmt-d11-query-park.py, willfaust/dxmt pull request #58 by Dragooon; see that script).
+   * Games build a GPU fence out of `while (GetData(event) == S_FALSE) {}`; once the polls of one query come in a burst this parks the
+   * caller on the queue's shared event until the query's value is signalled, at most 1 ms, and then answers. A one-off poll never
+   * waits. The park happens only once the chunk that holds the signal has been committed, after the flush GetData would do anyway.
+   * Opt-in: env.MADEIRA_D3D11_QUERY_PARK = 1 (exactly "1"). */
+  static bool
+  madeiraQueryParkEnabled() {
+    static const bool enabled = [] {
+      const char *value = std::getenv("MADEIRA_D3D11_QUERY_PARK");
+      bool on = value && !std::strcmp(value, "1");
+      if (on)
+        WARN("[query-park] madeira-bcd: D3D11 event-query parking on (env.MADEIRA_D3D11_QUERY_PARK = 1)");
+      return on;
+    }();
+    return enabled;
+  }
+
+  /* Left by a park whose poll stayed pending, taken by madeiraQueryProbe: a parked poll takes up to 1 ms, so the probe's clock read
+   * (once in 65,536 polls) would put [query-stuck] and the timestamp watchdog 44 times later. */
+  static bool &
+  madeiraParkedFlag() {
+    static thread_local bool parked = false;
+    return parked;
+  }
+
+  static bool
+  madeiraParkedPollTaken() {
+    bool &flag = madeiraParkedFlag();
+    const bool taken = flag;
+    flag = false;
+    return taken;
+  }
+
+  HRESULT
+  madeiraParkOnEventQuery(MTLD3D11EventQuery *query, UINT &GetDataFlags) {
+    if (opt::ShouldFlushForPendingEventQuery(
+            cmd_queue.CurrentSeqId(), query->IssueChunk(), (GetDataFlags & D3D11_ASYNC_GETDATA_DONOTFLUSH) != 0
+        )) {
+      cmd_queue.CurrentFrameStatistics().event_stall++;
+      Flush();
+    }
+    GetDataFlags |= D3D11_ASYNC_GETDATA_DONOTFLUSH; /* done: the tail of GetData must not flush again */
+    auto now = std::chrono::steady_clock::now();
+    uint64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
+    if (!query->NotePendingPoll(now_ns) || cmd_queue.CurrentSeqId() <= query->IssueChunk())
+      return S_FALSE;
+    cmd_queue.event.waitUntilSignaledValue(query->ShouldBeSignaledAt(), 1);
+    g_perf.polls_parked.fetch_add(1, std::memory_order_relaxed);
+    g_perf.park_ns.fetch_add(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - now).count(),
+        std::memory_order_relaxed);
+    if (query->CheckEventState(cmd_queue.SignaledEventSeqId()) == EventState::Signaled)
+      return S_OK;
+    madeiraParkedFlag() = true;
+    return S_FALSE;
   }
 
   HRESULT
@@ -450,11 +629,36 @@ public:
       case EventState::Invalid:
         return DXGI_ERROR_INVALID_CALL;
       }
+      if (hr == S_FALSE && madeiraQueryParkEnabled())   /* madeira-bcd d11-query-park-v1 */
+        hr = madeiraParkOnEventQuery(static_cast<MTLD3D11EventQuery *>(pAsync), GetDataFlags);
+      if (hr == S_OK && cmd_queue.RealTimestampsEnabled() &&
+          (desc.Query == D3D11_QUERY_TIMESTAMP || desc.Query == D3D11_QUERY_TIMESTAMP_DISJOINT)) {
+        auto *event_query = static_cast<MTLD3D11EventQuery *>(pAsync);
+        const uint64_t wait_chunk =
+            (desc.Query == D3D11_QUERY_TIMESTAMP) ? event_query->TimestampChunk() : event_query->IssueChunk();
+        if (wait_chunk > 0) {
+          const uint64_t current_seq = cmd_queue.CurrentSeqId();
+          if (current_seq > wait_chunk) {
+            // Chunk has been committed; ensure WaitForFinishThread has recorded its GPUStartTime/GPUEndTime.
+            if (cmd_queue.CoherentSeqId() < wait_chunk && !cmd_queue.WaitCPUFenceBounded(wait_chunk, 200'000)) {
+              hr = S_FALSE;
+              GetDataFlags |= D3D11_ASYNC_GETDATA_DONOTFLUSH;
+            }
+          } else if (desc.Query == D3D11_QUERY_TIMESTAMP && !event_query->TimestampHasGpuWork() &&
+                     ctx_state.has_dirty_op_since_last_event) {
+            // Start-of-chunk timestamp followed by unsubmitted GPU work: let GetData flush unless DONOTFLUSH.
+            hr = S_FALSE;
+          }
+        }
+      }
       break;
     }
     default:
       break;
     }
+    /* madeira-bcd d11-query-stuck-v1: the probe of an event-class query (madeiraQueryProbe above) */
+    if (desc.Query == D3D11_QUERY_EVENT || desc.Query == D3D11_QUERY_TIMESTAMP || desc.Query == D3D11_QUERY_TIMESTAMP_DISJOINT)
+      madeiraQueryProbe(pAsync, desc.Query, hr);
     switch (desc.Query) {
     case D3D11_QUERY_EVENT: {
       if (pData)
@@ -474,13 +678,30 @@ public:
       break;
     }
     case D3D11_QUERY_TIMESTAMP: {
-      if (pData)
-        *static_cast<UINT64 *>(pData) = 0;
+      if (pData) {
+        UINT64 ts = 0;
+        if (hr == S_OK && cmd_queue.RealTimestampsEnabled()) {
+          auto *event_query = static_cast<MTLD3D11EventQuery *>(pAsync);
+          const uint64_t chunk_id = event_query->TimestampChunk();
+          if (chunk_id > 0 && cmd_queue.CoherentSeqId() >= chunk_id) {
+            cmd_queue.QueryChunkTimestampNs(chunk_id, event_query->TimestampPoint(), ts);
+          } else {
+            ts = cmd_queue.LatestGpuTimestampNs();
+          }
+        }
+        *static_cast<UINT64 *>(pData) = ts;
+      }
       break;
     }
     case D3D11_QUERY_TIMESTAMP_DISJOINT: {
       if (pData) {
-        (*static_cast<D3D11_QUERY_DATA_TIMESTAMP_DISJOINT *>(pData)) = {1'000'000'000, FALSE};
+        if (hr == S_OK && cmd_queue.RealTimestampsEnabled()) {
+          auto *event_query = static_cast<MTLD3D11EventQuery *>(pAsync);
+          auto dj = cmd_queue.QueryTimestampDisjoint(event_query->DisjointBeginChunk(), event_query->IssueChunk());
+          (*static_cast<D3D11_QUERY_DATA_TIMESTAMP_DISJOINT *>(pData)) = {dj.frequency, dj.disjoint ? TRUE : FALSE};
+        } else {
+          (*static_cast<D3D11_QUERY_DATA_TIMESTAMP_DISJOINT *>(pData)) = {1'000'000'000, FALSE};
+        }
       }
       break;
     }
@@ -501,8 +722,17 @@ public:
            : g_perf.polls_other)
           .fetch_add(1, std::memory_order_relaxed);
     if (hr == S_FALSE && (GetDataFlags & D3D11_ASYNC_GETDATA_DONOTFLUSH) == 0) {
-      cmd_queue.CurrentFrameStatistics().event_stall++;
-      Flush();
+      bool should_flush = true;
+      if (desc.Query == D3D11_QUERY_EVENT || desc.Query == D3D11_QUERY_TIMESTAMP ||
+          desc.Query == D3D11_QUERY_TIMESTAMP_DISJOINT) {
+        should_flush = opt::ShouldFlushForPendingEventQuery(
+            cmd_queue.CurrentSeqId(), static_cast<MTLD3D11EventQuery *>(pAsync)->IssueChunk(), false
+        );
+      }
+      if (should_flush) {
+        cmd_queue.CurrentFrameStatistics().event_stall++;
+        Flush();
+      }
     }
     return hr;
   }
@@ -646,6 +876,7 @@ private:
   D3D11Multithread d3dmt_;
   bool ignore_map_flag_no_wait_;
   uint64_t staging_rename_budget_;
+  int staging_rename_budget_override_mb_ = -1;
   uint64_t staging_rename_refusals_ = 0;
 };
 

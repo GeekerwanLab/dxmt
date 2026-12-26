@@ -535,7 +535,7 @@ MTLD3D9Device::MTLD3D9Device(
 ) :
     m_parent(parent),
     m_isEx(isEx),
-    m_multithread(behaviorFlags & D3DCREATE_MULTITHREADED),
+    m_multithread((behaviorFlags & D3DCREATE_MULTITHREADED) || env::getEnvVar("MADEIRA_D3D9_FORCE_MT") == "1"), /* madeira-bcd: d9-batch-safety */
     m_metalDevice(std::move(metalDevice)),
     m_dxmtQueue(std::make_unique<dxmt::CommandQueue>(m_metalDevice)),
     m_internalCmdLib(m_metalDevice),
@@ -3046,6 +3046,8 @@ MTLD3D9Device::CreateTexture(
   // so it is correctness-neutral; shrinking it is a deferred memory tidy.
   if (IsNullFormat(Format) && (Usage & D3DUSAGE_RENDERTARGET))
     pixelFormat = WMTPixelFormatBGRA8Unorm;
+  census::textureFormat(0, (unsigned)Format, (unsigned)Pool, (unsigned)Usage, (unsigned)pixelFormat, Width, Height, 1,
+                        Levels);   /* madeira-bcd d9-texfmt-v1 */
   // Packed-YUV formats have no Metal pixel format but are creatable as a
   // CPU-only SCRATCH mirror; the texture-less branch below builds them. Let
   // them past the unsupported-format reject (any other pool stays
@@ -3290,6 +3292,8 @@ MTLD3D9Device::CreateVolumeTexture(
   // formats IsVolumeTextureFormat accepts, which all lower to a valid Metal
   // pixel format, so no reject is needed here.
   WMTPixelFormat pixelFormat = D3DFormatToMetal(Format, D3D9FormatUsage::SampleableTexture);
+  census::textureFormat(2, (unsigned)Format, (unsigned)Pool, (unsigned)Usage, (unsigned)pixelFormat, Width, Height, Depth,
+                        Levels);   /* madeira-bcd d9-texfmt-v1 */
 
   WMTTextureInfo info{};
   info.pixel_format = pixelFormat;
@@ -3388,6 +3392,8 @@ MTLD3D9Device::CreateCubeTexture(
   else if (Usage & D3DUSAGE_DEPTHSTENCIL)
     formatUsage = D3D9FormatUsage::DepthStencil;
   WMTPixelFormat pixelFormat = D3DFormatToMetal(Format, formatUsage);
+  census::textureFormat(1, (unsigned)Format, (unsigned)Pool, (unsigned)Usage, (unsigned)pixelFormat, EdgeLength, EdgeLength, 6,
+                        Levels);   /* madeira-bcd d9-texfmt-v1 */
   // 'NULL' FOURCC render-target cube: CheckDeviceFormat advertises NULL for
   // cube RTs (the TEXTURE/CUBETEXTURE branch), so back it with BGRA8 like the
   // 2D path to keep caps and create consistent. The desc keeps D3DFMT_NULL.
@@ -7459,7 +7465,8 @@ MTLD3D9Device::DrawPrimitive(D3DPRIMITIVETYPE PrimitiveType, UINT StartVertex, U
     if (ib_handle == 0)
       return D3D_OK;
     BatchedDraw draw{};
-    draw.cap = BuildDrawCapture();
+    // madeira-bcd: DXMT_D9_VB_RANGE. The fan's own index buffer reads the vertices [StartVertex, StartVertex + PrimitiveCount + 2) of every stream.
+    draw.cap = BuildDrawCapture(d9ib::kNone, d9ib::kNone, StartVertex, static_cast<uint64_t>(PrimitiveCount) + 2u);
     draw.type = BatchedDraw::kIndexed;
     draw.primitive_type = D3DPT_TRIANGLELIST;
     draw.vertex_or_index_count = PrimitiveCount * 3;
@@ -7473,7 +7480,9 @@ MTLD3D9Device::DrawPrimitive(D3DPRIMITIVETYPE PrimitiveType, UINT StartVertex, U
   }
   UINT vertex_count = prim_to_vertex_count(PrimitiveType, PrimitiveCount);
   BatchedDraw draw{};
-  draw.cap = BuildDrawCapture();
+  // madeira-bcd: DXMT_D9_VB_RANGE. The draw reads the vertices [StartVertex, StartVertex + count) of every stream (a primitive type it does not
+  // know gives 0: no range).
+  draw.cap = BuildDrawCapture(d9ib::kNone, d9ib::kNone, StartVertex, d9vb::vertexCount(PrimitiveType, PrimitiveCount));
   draw.type = BatchedDraw::kNonIndexed;
   draw.primitive_type = PrimitiveType;
   draw.vertex_or_index_count = vertex_count;
@@ -7537,7 +7546,7 @@ MTLD3D9Device::DrawIndexedPrimitive(
     if (ib_handle == 0)
       return D3D_OK;
     BatchedDraw draw{};
-    draw.cap = BuildDrawCapture();
+    draw.cap = BuildDrawCapture(d9ib::kNone, d9ib::kNone);  // madeira-bcd: DXMT_D9_IB_RANGE, not the bound index buffer
     draw.type = BatchedDraw::kIndexed;
     draw.primitive_type = D3DPT_TRIANGLELIST;
     draw.vertex_or_index_count = fan_prim_count * 3;
@@ -7583,7 +7592,7 @@ MTLD3D9Device::DrawIndexedPrimitive(
         if (ib_handle == 0)
           return D3D_OK;
         BatchedDraw draw{};
-        draw.cap = BuildDrawCapture();
+        draw.cap = BuildDrawCapture(d9ib::kNone, d9ib::kNone);  // madeira-bcd: DXMT_D9_IB_RANGE, not the bound index buffer
         draw.type = BatchedDraw::kIndexed;
         draw.primitive_type = PrimitiveType;
         draw.vertex_or_index_count = strip_count;
@@ -7598,7 +7607,17 @@ MTLD3D9Device::DrawIndexedPrimitive(
   }
   UINT index_count = prim_to_vertex_count(PrimitiveType, PrimitiveCount);
   BatchedDraw draw{};
-  draw.cap = BuildDrawCapture();
+  {
+    // madeira-bcd: DXMT_D9_IB_RANGE. The bytes of the bound index buffer this draw reads (the encode reads index_count indices
+    // from StartIndex * index size); a range outside the buffer keeps the whole-mirror refresh.
+    const uint64_t isz = m_indexBuffer->indexFormat() == D3DFMT_INDEX32 ? 4u : 2u;
+    uint32_t ib_lo = d9ib::kWhole, ib_hi = d9ib::kWhole;
+    d9ib::clampRange(
+        static_cast<uint64_t>(StartIndex) * isz, (static_cast<uint64_t>(StartIndex) + index_count) * isz,
+        m_indexBuffer->size(), ib_lo, ib_hi
+    );
+    draw.cap = BuildDrawCapture(ib_lo, ib_hi);
+  }
   draw.type = BatchedDraw::kIndexed;
   draw.primitive_type = PrimitiveType;
   draw.vertex_or_index_count = index_count;
@@ -7613,7 +7632,7 @@ MTLD3D9Device::DrawIndexedPrimitive(
 // Validation gate reads from capture (caller-provided or UP-built at queue time).
 // UP build at queue time ensures validation sees shader/RT bindings from draw thread, not FlushDrawBatch thread.
 MTLD3D9Device::D3D9DrawCapture
-MTLD3D9Device::BuildDrawCapture() {
+MTLD3D9Device::BuildDrawCapture(uint32_t ib_lo, uint32_t ib_hi, uint32_t vb_first, uint64_t vb_count) {
   // Bring every bound buffer's device copy up to date before the record timer
   // starts. The refresh charges itself to the staging axis, so timing it here as
   // well would count it on two axes that the frontend total adds together, and
@@ -7621,12 +7640,26 @@ MTLD3D9Device::BuildDrawCapture() {
   // cache is current, and refreshing every stream before any is frozen still
   // leaves each rename ahead of the freeze that names it. The pre-draw sweeps in
   // QueueBatchedDraw sit outside their timer for the same reason.
-  for (uint32_t s = 0; s < D3D9_MAX_VERTEX_STREAMS; ++s) {
-    if (auto *vb = m_vertexBuffers[s].ptr())
-      vb->refreshWholeMirror();
+  // madeira-bcd: DXMT_D9_VB_RANGE (d3d9_vb_range.hpp). Off by default: the loop below, as it was. With DXMT_D9_VB_RANGE=1 a non-indexed
+  // draw refreshes only the vertex bytes it reads, and every other draw keeps the whole-mirror refresh.
+  if (d9vb::rangeRefreshEnabled()) {
+    RefreshVertexBuffersForDraw(vb_first, vb_count);
+  } else {
+    for (uint32_t s = 0; s < D3D9_MAX_VERTEX_STREAMS; ++s) {
+      if (auto *vb = m_vertexBuffers[s].ptr())
+        vb->refreshWholeMirror();
+    }
   }
-  if (m_indexBuffer.ptr() != nullptr)
-    m_indexBuffer->refreshWholeMirror();
+  if (m_indexBuffer.ptr() != nullptr) {
+    // madeira-bcd: DXMT_D9_IB_RANGE (d3d9_ib_range.hpp). With DXMT_D9_IB_RANGE=0 every draw refreshes the whole mirror, as before.
+    if (!d9ib::rangeRefreshEnabled() || ib_lo == d9ib::kWhole) {
+      m_indexBuffer->refreshWholeMirror();
+      if (d9ib::rangeRefreshEnabled())
+        m_indexBuffer->noteWholeRead();
+    } else if (ib_lo != d9ib::kNone) {
+      m_indexBuffer->refreshRange(ib_lo, ib_hi);
+    }
+  }
 
   // POD state read by Resolve from D9EncodingState; setter-flush invariant ensures batch shares one snapshot.
   // Ref-counted state via setter ops into m_encodeSideRefs.
@@ -7674,6 +7707,56 @@ MTLD3D9Device::BuildDrawCapture() {
   }
 
   return cap;
+}
+
+// madeira-bcd: DXMT_D9_VB_RANGE (Resident Evil 4, B1TDSR; d3d9_vb_range.hpp, tools/patch-dxmt-d9-vb-range.py). BuildDrawCapture's
+// vertex-buffer refresh while DXMT_D9_VB_RANGE=1. A non-indexed draw (vb_first != d9vb::kWhole) reads the vertices
+// [vb_first, vb_first + vb_count) of every bound stream, so only those bytes have to reach the generation it binds: d9vb::planDraw says
+// for which streams that holds (a declaration whose elements fit the stride, the default frequency everywhere, a known stride, a
+// buffer of its own). Every other stream, and every draw that gave no range (indexed, user-pointer, ProcessVertices), takes the
+// whole-mirror refresh and marks the whole buffer read. Refreshing every stream before any is frozen keeps each rename ahead of the
+// freeze that names it, as in the loop this replaces. Calling thread, device lock, between draws.
+void
+MTLD3D9Device::RefreshVertexBuffersForDraw(uint32_t vb_first, uint64_t vb_count) {
+  static_assert(sizeof(UINT) == sizeof(uint32_t), "m_streamFreq is read as uint32_t");
+  static_assert(D3D9_MAX_VERTEX_STREAMS == d9vb::kMaxStreams, "d3d9_vb_range.hpp mirrors the stream count");
+  static_assert(
+      d9vb::kPointList == D3DPT_POINTLIST && d9vb::kLineList == D3DPT_LINELIST && d9vb::kLineStrip == D3DPT_LINESTRIP &&
+          d9vb::kTriangleList == D3DPT_TRIANGLELIST && d9vb::kTriangleStrip == D3DPT_TRIANGLESTRIP &&
+          d9vb::kTriangleFan == D3DPT_TRIANGLEFAN,
+      "d3d9_vb_range.hpp mirrors the primitive types"
+  );
+  d9vb::StreamIn in[D3D9_MAX_VERTEX_STREAMS];
+  for (uint32_t s = 0; s < D3D9_MAX_VERTEX_STREAMS; ++s) {
+    auto *vb = m_vertexBuffers[s].ptr();
+    in[s] = {vb, m_streamOffsets[s], m_streamStrides[s], 0, vb ? vb->size() : 0};
+  }
+  const bool declared = m_vertexDeclaration.ptr() != nullptr;
+  if (declared && vb_first != d9vb::kWhole) {
+    // How far into one vertex the declaration reaches on each stream. An element that reaches past the stream's stride would read
+    // bytes of the next vertex (or past the last one) that the range of the draw does not cover: that stream keeps the whole refresh.
+    const D3DVERTEXELEMENT9 *e = m_vertexDeclaration->elements();
+    for (UINT i = 0, n = m_vertexDeclaration->elementCount(); i < n; ++i) {
+      if (e[i].Stream >= D3D9_MAX_VERTEX_STREAMS)   // D3DDECL_END, and the streams the draw drops
+        continue;
+      const uint32_t end = e[i].Offset + decl_element_byte_size(e[i].Type);
+      if (end > in[e[i].Stream].extent)
+        in[e[i].Stream].extent = end;
+    }
+  }
+  d9vb::StreamPlan plan[D3D9_MAX_VERTEX_STREAMS];
+  d9vb::planDraw(vb_first, vb_count, declared, m_streamFreq, in, plan);
+  for (uint32_t s = 0; s < D3D9_MAX_VERTEX_STREAMS; ++s) {
+    auto *vb = m_vertexBuffers[s].ptr();
+    if (!vb)
+      continue;
+    if (plan[s].range) {
+      vb->refreshRange(plan[s].lo, plan[s].hi);
+    } else {
+      vb->refreshWholeMirror();
+      vb->noteWholeRead();
+    }
+  }
 }
 
 void
@@ -10424,6 +10507,13 @@ MTLD3D9Device::ResolveBatchedDrawForChunk(
   // every POSITIONT draw takes the generated path whatever is bound.
   if (!decl || !rt0)
     return false;
+  /* madeira-bcd: d9-batch-safety (Grim Dawn WBK361): guard against a null/incomplete pod_snapshot from a racing caller. */
+  if (!bd.pod_snapshot || !bd.pod_snapshot->render_states || !bd.pod_snapshot->sampler_states) {
+    static std::atomic<uint32_t> null_pod{0};
+    if (null_pod.fetch_add(1, std::memory_order_relaxed) < 8)
+      Logger::warn("[d9-batch] madeira-bcd: d9-batch-safety null pod_snapshot in ResolveBatchedDrawForChunk");
+    return false;
+  }
   // Read the flag the declaration derived at creation rather than rescanning
   // its elements: this runs on every draw with a shader bound, outside the
   // cluster cache, so the scan was the per-draw cost of a fixed property.
@@ -10905,6 +10995,12 @@ MTLD3D9Device::FlushDrawBatch() {
 
     for (auto &ref : ops) {
       if (ref.kind == PendingOpRef::SetRef) {
+        if (ref.index >= ref_ops.size()) {
+          static std::atomic<uint32_t> oob_ref{0};
+          if (oob_ref.fetch_add(1, std::memory_order_relaxed) < 8)
+            Logger::warn(str::format("[d9-batch] madeira-bcd: d9-batch-safety OOB SetRef idx=", ref.index, " size=", ref_ops.size()));
+          continue;
+        }
         // Apply the ref-state mutation onto the persistent encode-side
         // mirror BEFORE any subsequent Draw reads it. The walker is the
         // sole writer of m_encodeSideRefs; mutating mid-encoder is safe
@@ -10914,6 +11010,12 @@ MTLD3D9Device::FlushDrawBatch() {
         continue;
       }
       if (ref.kind == PendingOpRef::Draw) {
+        if (ref.index >= draws.size()) {
+          static std::atomic<uint32_t> oob_draw{0};
+          if (oob_draw.fetch_add(1, std::memory_order_relaxed) < 8)
+            Logger::warn(str::format("[d9-batch] madeira-bcd: d9-batch-safety OOB Draw idx=", ref.index, " size=", draws.size()));
+          continue;
+        }
         auto &bd = draws[ref.index];
         {
           // Reset before every resolve. The record is reused across draws to
@@ -10993,6 +11095,12 @@ MTLD3D9Device::FlushDrawBatch() {
         prev_attachments.resolved_rt_count = res.resolved_rt_count;
         prev_attachments.valid = true;
       } else { // Blit
+        if (ref.index >= blits.size()) {
+          static std::atomic<uint32_t> oob_blit{0};
+          if (oob_blit.fetch_add(1, std::memory_order_relaxed) < 8)
+            Logger::warn(str::format("[d9-batch] madeira-bcd: d9-batch-safety OOB Blit idx=", ref.index, " size=", blits.size()));
+          continue;
+        }
         auto &op = blits[ref.index];
         switch (op.kind) {
         case MTLD3D9Device::PendingBlitOp::Kind::Stretch:
@@ -11376,7 +11484,7 @@ MTLD3D9Device::DrawPrimitiveUP(
     if (ib_handle == 0)
       return D3D_OK;
     BatchedDraw draw{};
-    draw.cap = BuildDrawCapture();
+    draw.cap = BuildDrawCapture(d9ib::kNone, d9ib::kNone);  // madeira-bcd: DXMT_D9_IB_RANGE, not the bound index buffer
     draw.type = BatchedDraw::kIndexed;
     draw.primitive_type = D3DPT_TRIANGLELIST;
     draw.vertex_or_index_count = PrimitiveCount * 3;
@@ -11394,7 +11502,7 @@ MTLD3D9Device::DrawPrimitiveUP(
   }
 
   BatchedDraw draw{};
-  draw.cap = BuildDrawCapture();
+  draw.cap = BuildDrawCapture(d9ib::kNone, d9ib::kNone);  // madeira-bcd: DXMT_D9_IB_RANGE, not the bound index buffer
   draw.type = BatchedDraw::kNonIndexed;
   draw.primitive_type = PrimitiveType;
   draw.vertex_or_index_count = vertex_count;
@@ -11493,7 +11601,7 @@ MTLD3D9Device::DrawIndexedPrimitiveUP(
     if (ib_handle == 0)
       return D3D_OK;
     BatchedDraw draw{};
-    draw.cap = BuildDrawCapture();
+    draw.cap = BuildDrawCapture(d9ib::kNone, d9ib::kNone);  // madeira-bcd: DXMT_D9_IB_RANGE, not the bound index buffer
     draw.type = BatchedDraw::kIndexed;
     draw.primitive_type = D3DPT_TRIANGLELIST;
     draw.vertex_or_index_count = PrimitiveCount * 3;

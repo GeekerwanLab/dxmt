@@ -1,5 +1,6 @@
 #pragma once
 #include "winemetal.h"
+#include "dxmt_opt_policy.hpp"
 #include <cstdint>
 #include "ftl.hpp"
 
@@ -32,25 +33,30 @@ struct DXMT_RESOURCE_RESIDENCY_STATE {
   DXMT_RESOURCE_RESIDENCY last_residency_mask = DXMT_RESOURCE_RESIDENCY_NULL;
 };
 
+static_assert(DXMT_RESOURCE_RESIDENCY_VERTEX_READ == opt::kResVertexRead);
+static_assert(DXMT_RESOURCE_RESIDENCY_VERTEX_WRITE == opt::kResVertexWrite);
+static_assert(DXMT_RESOURCE_RESIDENCY_FRAGMENT_READ == opt::kResFragmentRead);
+static_assert(DXMT_RESOURCE_RESIDENCY_FRAGMENT_WRITE == opt::kResFragmentWrite);
+static_assert(DXMT_RESOURCE_RESIDENCY_OBJECT_READ == opt::kResObjectRead);
+static_assert(DXMT_RESOURCE_RESIDENCY_OBJECT_WRITE == opt::kResObjectWrite);
+static_assert(DXMT_RESOURCE_RESIDENCY_MESH_READ == opt::kResMeshRead);
+static_assert(DXMT_RESOURCE_RESIDENCY_MESH_WRITE == opt::kResMeshWrite);
+static_assert(DXMT_RESOURCE_RESIDENCY_MESH_GS_READ == opt::kResMeshGsRead);
+static_assert(DXMT_RESOURCE_RESIDENCY_MESH_GS_WRITE == opt::kResMeshGsWrite);
+static_assert(DXMT_RESOURCE_RESIDENCY_OBJECT_GS_READ == opt::kResObjectGsRead);
+static_assert(DXMT_RESOURCE_RESIDENCY_OBJECT_GS_WRITE == opt::kResObjectGsWrite);
+
 constexpr bool
-CheckResourceResidency(DXMT_RESOURCE_RESIDENCY_STATE &state, uint64_t encoder_id, DXMT_RESOURCE_RESIDENCY &requested) {
-  if (encoder_id > state.last_encoder_id) {
-    state.last_residency_mask = requested;
-    state.last_encoder_id = encoder_id;
-    requested = state.last_residency_mask;
-    return true;
-  }
-  if (encoder_id == state.last_encoder_id) {
-    if ((state.last_residency_mask & requested) == requested) {
-      // it's already resident
-      return false;
-    }
-    state.last_residency_mask = requested | state.last_residency_mask;
-    requested = state.last_residency_mask;
-    return true;
-  }
-  // invalid
-  return false;
+CheckResourceResidency(
+    DXMT_RESOURCE_RESIDENCY_STATE &state, uint64_t encoder_id, DXMT_RESOURCE_RESIDENCY &requested,
+    bool is_compute = false
+) {
+  uint32_t last_mask = static_cast<uint32_t>(state.last_residency_mask);
+  uint32_t req_mask = static_cast<uint32_t>(requested);
+  const bool emit = opt::CheckResidencyDelta(state.last_encoder_id, last_mask, encoder_id, req_mask, is_compute);
+  state.last_residency_mask = static_cast<DXMT_RESOURCE_RESIDENCY>(last_mask);
+  requested = static_cast<DXMT_RESOURCE_RESIDENCY>(req_mask);
+  return emit;
 };
 
 constexpr WMTResourceUsage

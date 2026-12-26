@@ -7,6 +7,8 @@
 #include "com/com_private_data.hpp"
 #include "d3d9.h"
 #include "d3d9_buffer_map.hpp"
+#include "d3d9_ib_range.hpp"
+#include "d3d9_vb_range.hpp"
 #include "dxmt_buffer.hpp"
 #include "dxmt_dynamic.hpp"
 
@@ -82,6 +84,13 @@ public:
   // also what lets the copy be hoisted ahead of a render pass instead of
   // splitting one.
   void refreshWholeMirror();
+  // madeira-bcd: DXMT_D9_VB_RANGE (d3d9_vb_range.hpp). refreshRange: a non-indexed draw that reads [lo, hi) of this buffer; noteWholeRead:
+  // a draw that read it without saying where. Called only while DXMT_D9_VB_RANGE=1 (off by default).
+  void refreshRange(uint32_t lo, uint32_t hi);
+  void
+  noteWholeRead() {
+    m_range.onWholeRead(m_size);
+  }
   // Raw access to the owning device: same rationale as
   // MTLD3D9Surface / MTLD3D9Texture: SetStreamSource's cross-device
   // check needs identity, not a public ref, on a hot path.
@@ -128,6 +137,9 @@ private:
   // (d3d9_buffer_map.hpp, direct mapping): a DEFAULT + DYNAMIC buffer in a
   // 64-bit guest. There is then no mirror and nothing to refresh.
   bool m_direct = false;
+  // madeira-bcd: DXMT_D9_VB_RANGE. Which bytes of the current generation draws read and which hold the mirror (d3d9_ib_range.hpp's state
+  // machine); unused unless DXMT_D9_VB_RANGE=1.
+  d9ib::RangeState m_range;
   // Nested Lock/Unlock depth; the upload fires on the outer Unlock only.
   D3D9BufferLockCount m_lockCount;
   // The process-owned host mirror, never registered with Metal; the dtor
@@ -211,6 +223,13 @@ public:
     return m_dirty;
   }
   void refreshWholeMirror();
+  // madeira-bcd: DXMT_D9_IB_RANGE (d3d9_ib_range.hpp). refreshRange: an indexed draw that reads [lo, hi) of this buffer; noteWholeRead:
+  // a draw that read it without saying where. Called only while the range refresh is on (the default; DXMT_D9_IB_RANGE=0 is off).
+  void refreshRange(uint32_t lo, uint32_t hi);
+  void
+  noteWholeRead() {
+    m_range.onWholeRead(m_size);
+  }
   // Host-mapped pointer to the current index data: the allocation draws read
   // when the buffer is direct-mapped, else the host mirror, which is then
   // authoritative. The index fan-remap path in d3d9_device.cpp reads the
@@ -249,6 +268,9 @@ private:
   bool m_writeLocked = false;
   // See MTLD3D9VertexBuffer::m_direct.
   bool m_direct = false;
+  // madeira-bcd: DXMT_D9_IB_RANGE. Which bytes of the current generation draws read and which hold the mirror (d3d9_ib_range.hpp);
+  // unused with DXMT_D9_IB_RANGE=0.
+  d9ib::RangeState m_range;
   D3D9BufferLockCount m_lockCount;
   UINT m_size;
   DWORD m_usage;

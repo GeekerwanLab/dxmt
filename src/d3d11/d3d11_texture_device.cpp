@@ -11,6 +11,7 @@
 #include "util_win32_compat.h"
 #include "config/config.hpp"   /* ml675: d3d11.mipClampBC */
 #include "d3d11_mip_clamp_policy.hpp"   /* ml2000: d3d11.mipClampAuto */
+#include "dxmt_opt_policy.hpp"
 #include "util_env.hpp"
 #include "util_madeira_switch.hpp"
 #include "winemetal.h"
@@ -92,6 +93,67 @@ LocalShareOpen(MTLD3D11Device *pDevice, uintptr_t handle, REFIID riid, void **pp
   }
   return share.open(share.texture, pDevice, riid, ppTexture);
 }
+
+/* madeira-bcd: SRV GetDesc resolves MipLevels / ArraySize = -1 (Dark Souls III, builds 565-622: it sized an array with the
+ * 0xFFFFFFFF GetDesc returned). env.MADEIRA_SRV_GETDESC_RESOLVE = 1 (or d3d11.srvGetDescResolve=1); off by default. */
+namespace {
+
+bool MadeiraSrvResolveOn() {
+  static const bool on = [] {
+    const std::string env_v = env::getEnvVar("MADEIRA_SRV_GETDESC_RESOLVE");
+    if (!env_v.empty())
+      return env_v != "0";
+    return Config::getInstance().getOption<int>("d3d11.srvGetDescResolve", 0) > 0;
+  }();
+  return on;
+}
+
+template <typename SrvDesc>
+void MadeiraResolveSrvCounts(SrvDesc &d, uint32_t mips, uint32_t slices) {
+  static std::atomic<unsigned> resolved_n{0};
+  auto fix = [&](UINT &count, UINT first, uint32_t total) {
+    if (~count != 0)
+      return;
+    UINT real = total > first ? total - first : 1;
+    unsigned n = ++resolved_n;
+    if (n <= 8 || !(n & (n - 1)))
+      ERR("[srv-getdesc] madeira-bcd #", n, " view dimension ", (unsigned)d.ViewDimension, ": count 0xffffffff -> ", real,
+          " (first ", first, ", resource total ", total, ")");
+    count = real;
+  };
+  switch (d.ViewDimension) {
+  case D3D11_SRV_DIMENSION_TEXTURE1D:
+    fix(d.Texture1D.MipLevels, d.Texture1D.MostDetailedMip, mips);
+    break;
+  case D3D11_SRV_DIMENSION_TEXTURE1DARRAY:
+    fix(d.Texture1DArray.MipLevels, d.Texture1DArray.MostDetailedMip, mips);
+    fix(d.Texture1DArray.ArraySize, d.Texture1DArray.FirstArraySlice, slices);
+    break;
+  case D3D11_SRV_DIMENSION_TEXTURE2D:
+    fix(d.Texture2D.MipLevels, d.Texture2D.MostDetailedMip, mips);
+    break;
+  case D3D11_SRV_DIMENSION_TEXTURE2DARRAY:
+    fix(d.Texture2DArray.MipLevels, d.Texture2DArray.MostDetailedMip, mips);
+    fix(d.Texture2DArray.ArraySize, d.Texture2DArray.FirstArraySlice, slices);
+    break;
+  case D3D11_SRV_DIMENSION_TEXTURE2DMSARRAY:
+    fix(d.Texture2DMSArray.ArraySize, d.Texture2DMSArray.FirstArraySlice, slices);
+    break;
+  case D3D11_SRV_DIMENSION_TEXTURE3D:
+    fix(d.Texture3D.MipLevels, d.Texture3D.MostDetailedMip, mips);
+    break;
+  case D3D11_SRV_DIMENSION_TEXTURECUBE:
+    fix(d.TextureCube.MipLevels, d.TextureCube.MostDetailedMip, mips);
+    break;
+  case D3D11_SRV_DIMENSION_TEXTURECUBEARRAY:
+    fix(d.TextureCubeArray.MipLevels, d.TextureCubeArray.MostDetailedMip, mips);
+    break;
+  default:
+    break;
+  }
+}
+
+} // namespace
 
 #pragma region DeviceTexture
 
@@ -439,6 +501,8 @@ public:
       return S_FALSE;
     }
     TextureViewKey key = underlying_texture_->createView(descriptor);
+    if (MadeiraSrvResolveOn())   /* madeira-bcd: SRV GetDesc resolves MipLevels / ArraySize = -1 */
+      MadeiraResolveSrvCounts(finalDesc, this->desc.MipLevels, arraySize);
     *ppView = ref(new TextureSRV(key, &finalDesc, this, this->m_parent));
     return S_OK;
   };
@@ -751,7 +815,10 @@ HRESULT CreateDeviceTextureInternal(MTLD3D11Device *pDevice,
   auto &initializer = pDevice->GetDXMTDevice().queue().initializer;
 
   auto initialize = [&](Rc<TextureAllocation> &&allocation) {
+    const bool is_memoryless = allocation->flags().test(TextureAllocationFlag::Memoryless);
     texture->rename(std::move(allocation));
+    if (is_memoryless)
+      return;
     if (!pInitialData) {
       for (auto sub : EnumerateSubresources(physDesc)) {
         initializer.initWithZero(texture.ptr(), texture->current(), sub.ArraySlice, sub.MipLevel);
@@ -795,12 +862,24 @@ HRESULT CreateDeviceTextureInternal(MTLD3D11Device *pDevice,
        * remote backend cannot pass IOSurfaces between machines). The texture
        * itself exists, so keep it and carry on unshared: an engine asking for
        * a shared flag it will never exercise loses nothing, while E_FAIL was
-       * a fatal in the caller. */
+       * a fatal in the caller.
+       * madeira-bcd (thebcd69/bcd-games#102): when opt-in MADEIRA_D3D11_LOCAL_SHARE=1
+       * is set, share the texture in-process here too (mirroring !WMTBootstrapRegister
+       * below) so GetSharedHandle / OpenSharedResource work when machPort is 0. */
+      const bool local_share = LocalShareEnabled() && !(finalDesc.MiscFlags & D3D11_RESOURCE_MISC_SHARED_NTHANDLE);
       static bool said = false;
-      if (!said) { said = true; ERR("DeviceTexture: no mach port for a shared texture; continuing unshared"); }
+      if (!said) {
+        said = true;
+        if (local_share)
+          ERR("[local-share-nomach] DeviceTexture: no mach port for a shared texture; sharing it within the process");
+        else
+          ERR("DeviceTexture: no mach port for a shared texture; continuing unshared");
+      }
       initialize(std::move(allocation));
       auto *tex = ref(new DeviceTexture<tag>(&finalDesc, std::move(texture), pDevice));
       tex->SetMipBias(mip_bias);
+      if (local_share)
+        tex->ShareLocally();
       *ppTexture = reinterpret_cast<typename tag::COM_IMPL *>(tex);
       return S_OK;
     }
@@ -869,6 +948,44 @@ HRESULT CreateDeviceTextureInternal(MTLD3D11Device *pDevice,
   flags.set(finalDesc.CPUAccessFlags ? TextureAllocationFlag::GpuManaged : TextureAllocationFlag::GpuPrivate);
   if (finalDesc.Usage == D3D11_USAGE_IMMUTABLE)
     flags.set(TextureAllocationFlag::GpuReadonly);
+  if constexpr (std::is_same_v<typename tag::DESC1, D3D11_TEXTURE2D_DESC1>) {
+    static_assert(D3D11_BIND_SHADER_RESOURCE == opt::kBindShaderResource);
+    static_assert(D3D11_BIND_RENDER_TARGET == opt::kBindRenderTarget);
+    static_assert(D3D11_BIND_DEPTH_STENCIL == opt::kBindDepthStencil);
+    static_assert(D3D11_BIND_UNORDERED_ACCESS == opt::kBindUnorderedAccess);
+    static_assert(WMTTextureUsageRenderTarget == opt::kMetalUsageRenderTargetOnly);
+    static const bool memoryless_enabled = [] {
+#ifdef DXMT_IOS
+      const std::string v = env::getEnvVar("DXMT_IOS_MEMORYLESS");
+      if (v == "0" || v == "false" || v == "off")
+        return false;
+      return true;
+#else
+      return false;
+#endif
+    }();
+    opt::MemorylessCandidateInput ml_in{};
+#ifdef DXMT_IOS
+    ml_in.is_ios = true;
+#else
+    ml_in.is_ios = false;
+#endif
+    ml_in.supports_apple_tbdr = pDevice->GetMTLDevice().supportsFamily(WMTGPUFamilyApple5);
+    ml_in.enabled = memoryless_enabled;
+    ml_in.is_texture_2d = true;
+    ml_in.is_default_usage = (finalDesc.Usage == D3D11_USAGE_DEFAULT);
+    ml_in.has_initial_data = (pInitialData != nullptr);
+    ml_in.bind_flags = finalDesc.BindFlags;
+    ml_in.cpu_access_flags = finalDesc.CPUAccessFlags;
+    ml_in.misc_flags = finalDesc.MiscFlags;
+    ml_in.mip_levels = info.mipmap_level_count;
+    ml_in.array_size = info.array_length;
+    ml_in.sample_count = info.sample_count;
+    ml_in.metal_usage = static_cast<uint32_t>(info.usage);
+    if (opt::IsMemorylessCandidate(ml_in)) {
+      flags.set(TextureAllocationFlag::Memoryless);
+    }
+  }
   if (single_subresource && (finalDesc.BindFlags & D3D11_BIND_DEPTH_STENCIL)) {
     Rc<RenamableTexturePool> renamable = new RenamableTexturePool(texture.ptr(), 32, flags);
     initialize(renamable->getNext(0));

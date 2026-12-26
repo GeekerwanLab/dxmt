@@ -1,5 +1,7 @@
 #include "dxmt_command_queue.hpp"
 #include "Metal.hpp"
+#include "dxmt_dynamic.hpp"
+#include "dxmt_staging.hpp"
 #include "dxmt_statistics.hpp"
 #include "util_env.hpp"
 #include "util_win32_compat.h"
@@ -7,6 +9,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 
 #define ASYNC_ENCODING 1
 
@@ -44,6 +47,7 @@ CommandQueue::CommandQueue(WMT::Device device) :
     chunk.reset();
   };
   event = device.newSharedEvent();
+  RefreshRingHeadroom(true);
 
   std::string env = env::getEnvVar("DXMT_CAPTURE_FRAME");
 
@@ -97,7 +101,12 @@ CommandQueue::CommitCurrentChunk() {
   CommitChunkInternal(chunk, ready_for_encode.fetch_add(1, std::memory_order_relaxed));
 #endif
 
-  cpu_command_allocator.free_blocks(cpu_coherent.signaledValue());
+  const uint64_t coherent = cpu_coherent.signaledValue();
+  if (pending_cpu_cmd_trim_.exchange(false, std::memory_order_relaxed))
+    cpu_command_allocator.trim_blocks(coherent, CurrentPressureTier());
+  else
+    cpu_command_allocator.free_blocks(coherent);
+  reftracker_storage_allocator.free_blocks(coherent);
 }
 
 void
@@ -183,6 +192,23 @@ CommandQueue::WaitForFinishThread() {
     const bool device_error = chunk.attached_cmdbuf.status() == WMTCommandBufferStatusError;
     if (device_error) {
       ERR("Device error at frame ", chunk.frame_, ": ", chunk.attached_cmdbuf.error().description().getUTF8String());
+#ifndef __i386__
+      /* madeira-bcd: DXMT fault info -- the encoders of this command buffer
+       * that faulted, were affected or are unknown (madeira_ctl op 9). */
+      static const bool madeira_fi = env::getEnvVar("MADEIRA_DXMT_FAULT_INFO").starts_with("1");
+      if (madeira_fi) {
+        char fi_text[2048];
+        struct { uint64_t cb, buf, size; } fi_req = {
+            (uint64_t)chunk.attached_cmdbuf.handle, (uint64_t)(uintptr_t)fi_text, sizeof fi_text};
+        struct madeira_ctl_args fi_args = {};
+        fi_text[0] = 0;
+        fi_args.op = 9;
+        fi_args.ptr = (uint64_t)(uintptr_t)&fi_req;
+        MadeiraCtl(&fi_args);
+        if (fi_args.ret)
+          ERR("[fault-enc] madeira-bcd frame ", chunk.frame_, ": ", fi_text);
+      }
+#endif
       MarkDeviceError();
     }
     if (auto logs = chunk.attached_cmdbuf.logs()) {
@@ -191,7 +217,7 @@ CommandQueue::WaitForFinishThread() {
       }
     }
 
-    AccountGpuTime(chunk.attached_cmdbuf.handle, chunk.frame_);   /* ml1254 */
+    AccountGpuTime(chunk.attached_cmdbuf.handle, internal_seq, chunk.frame_, device_error);   /* ml1254 */
 
     if (chunk.signal_frame_latency_fence_ != ~0ull)
       frame_latency_fence_.signal(chunk.signal_frame_latency_fence_);
@@ -204,9 +230,12 @@ CommandQueue::WaitForFinishThread() {
     chunk_ongoing.fetch_sub(1, std::memory_order_release);
     dxmt::atomic_notify_one(chunk_ongoing);
 
+    RefreshRingHeadroom(false);
+    PollMemoryPressure(false);
     staging_allocator.free_blocks(internal_seq);
     copy_temp_allocator.free_blocks(internal_seq);
     argbuf_allocator.free_blocks(internal_seq);
+    reftracker_storage_allocator.free_blocks(internal_seq);
 
     internal_seq++;
   }
@@ -214,15 +243,143 @@ CommandQueue::WaitForFinishThread() {
   return 0;
 }
 
+bool
+CommandQueue::RealTimestampsEnabled() {
+  static const bool enabled = [] {
+    const std::string v = env::getEnvVar("DXMT_REAL_TIMESTAMPS");
+    if (v == "0" || v == "false" || v == "off")
+      return false;
+    return true;
+  }();
+  return enabled;
+}
+
+bool
+CommandQueue::QueryChunkTimestampNs(uint64_t seq_id, opt::TimestampSamplePoint point, uint64_t &out_ns) {
+  std::lock_guard<dxmt::mutex> lock(timestamp_mutex_);
+  return timestamp_tracker_.QueryTimestamp(seq_id, point, out_ns);
+}
+
+opt::TimestampDisjointResult
+CommandQueue::QueryTimestampDisjoint(uint64_t begin_seq_id, uint64_t end_seq_id) {
+  std::lock_guard<dxmt::mutex> lock(timestamp_mutex_);
+  return timestamp_tracker_.QueryDisjoint(begin_seq_id, end_seq_id, HasDeviceError());
+}
+
+uint64_t
+CommandQueue::LatestGpuTimestampNs() {
+  std::lock_guard<dxmt::mutex> lock(timestamp_mutex_);
+  return timestamp_tracker_.LatestTimestampNs();
+}
+
+namespace {
+std::atomic<uint64_t> g_staging_budget_bytes{
+#ifdef DXMT_IOS
+    opt::kStagingBudgetIosHighMB << 20
+#else
+    opt::kStagingBudgetDesktopMB << 20
+#endif
+};
+std::atomic<void (*)(uint8_t)> g_refill_trim_cb{nullptr};
+} // namespace
+
+void
+CommandQueue::SetStagingBudgetBytes(uint64_t bytes) {
+  g_staging_budget_bytes.store(bytes, std::memory_order_relaxed);
+}
+
+uint64_t
+CommandQueue::StagingBudgetBytes() {
+  return g_staging_budget_bytes.load(std::memory_order_relaxed);
+}
+
+void
+CommandQueue::SetRefillTrimCallback(void (*cb)(uint8_t tier)) {
+  g_refill_trim_cb.store(cb, std::memory_order_release);
+}
+
+void
+CommandQueue::PollMemoryPressure(bool force) {
+  static const uint32_t interval = [] {
+    const std::string v = env::getEnvVar("DXMT_PRESSURE_POLL_INTERVAL");
+    if (v.empty())
+      return opt::kDefaultPressurePollInterval;
+    long n = std::strtol(v.c_str(), nullptr, 0);
+    if (n <= 0)
+      return uint32_t(0);
+    return static_cast<uint32_t>(std::min<long>(n, 10000));
+  }();
+  if (!force) {
+    const uint64_t tick = pressure_poll_ticks_.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (!opt::ShouldPollMemoryPressure(tick, interval))
+      return;
+  }
+  struct madeira_ctl_args a = {};
+  a.op = 40;
+  MadeiraCtl(&a);
+  if (a.ret == 1) {
+    const auto tier = opt::ClampMemoryPressureTier(a.len);
+    const auto prev = opt::ClampMemoryPressureTier(
+        last_pressure_tier_.exchange(static_cast<uint8_t>(tier), std::memory_order_relaxed)
+    );
+    DynamicBuffer::setPressureTier(tier);
+    DynamicLinearTexture::setPressureTier(tier);
+    if (tier >= opt::MemoryPressureTier::Warn) {
+      TrimMemory(tier);
+    } else if (prev != tier) {
+      if (auto cb = g_refill_trim_cb.load(std::memory_order_acquire))
+        cb(static_cast<uint8_t>(tier));
+    }
+  }
+}
+
+void
+CommandQueue::TrimMemory(opt::MemoryPressureTier tier) {
+  if (tier < opt::MemoryPressureTier::Warn)
+    return;
+  const uint64_t coherent = cpu_coherent.signaledValue();
+  // cpu_command_allocator uses null_mutex and is strictly owned by CommitCurrentChunk().
+  pending_cpu_cmd_trim_.store(true, std::memory_order_relaxed);
+  staging_allocator.trim_blocks(coherent, tier);
+  copy_temp_allocator.trim_blocks(coherent, tier);
+  argbuf_allocator.trim_blocks(coherent, tier);
+  reftracker_storage_allocator.trim_blocks(coherent, tier);
+  initializer.trimMemory(tier);
+  DynamicBuffer::trimAll(coherent, tier);
+  DynamicLinearTexture::trimAll(coherent, tier);
+  RenamableTexturePool::trimAll(coherent, tier);
+  StagingResource::trimAllIdle(coherent, g_staging_budget_bytes.load(std::memory_order_relaxed), tier);
+  if (auto cb = g_refill_trim_cb.load(std::memory_order_acquire))
+    cb(static_cast<uint8_t>(tier));
+}
+
+void
+CommandQueue::RefreshRingHeadroom(bool force) {
+  if (!madeiraAdaptiveRingsEnabled())
+    return;
+  if (!force && (++ring_headroom_poll_ticks_ & 31u) != 0)
+    return;
+  struct madeira_ctl_args a = {};
+  a.op = 7;
+  MadeiraCtl(&a);
+  if (a.ret == 1) {
+    madeiraUpdateRingHeadroomMB(static_cast<int64_t>(a.len >> 20));
+  }
+}
+
 /* ml1254: see PerfCounters. Command buffers of one queue run in order, so the
  * busy time is the union of their [GPUStartTime, GPUEndTime] intervals. */
 void
-CommandQueue::AccountGpuTime(obj_handle_t cmdbuf, uint64_t frame) {
+CommandQueue::AccountGpuTime(obj_handle_t cmdbuf, uint64_t seq_id, uint64_t frame, bool device_error) {
   struct { uint64_t cb; double start, end; } t = {(uint64_t)cmdbuf, 0.0, 0.0};
   struct madeira_ctl_args a = {};
   a.op = 3;
   a.ptr = (uint64_t)(uintptr_t)&t;
   MadeiraCtl(&a);
+  if (RealTimestampsEnabled()) {
+    std::lock_guard<dxmt::mutex> lock(timestamp_mutex_);
+    timestamp_tracker_.RecordChunk(seq_id, t.start, t.end, a.ret != 0, device_error);
+  }
   if (!a.ret || t.end <= 0.0)
     return;
   if (perf_.window_frame == ~0ull) {
@@ -243,11 +400,12 @@ CommandQueue::AccountGpuTime(obj_handle_t cmdbuf, uint64_t frame) {
   const double waits = take(g_perf.map_waits), wait_ms = take(g_perf.map_wait_ns) / 1e6,
                unsubmitted = take(g_perf.map_waits_unsubmitted);
   const double pe = take(g_perf.polls_event), po = take(g_perf.polls_other);
+  const double parked = take(g_perf.polls_parked), park_ms = take(g_perf.park_ns) / 1e6;   /* madeira-bcd d11-query-park-v1 */
   const double draws = take(g_perf.draws), tess = take(g_perf.draws_tess), gs = take(g_perf.draws_gs);
   const double dec_ms = take(g_perf.decode_ns) / 1e6, refill_ms = take(g_perf.refill_ns) / 1e6;
   const double rw_ms = take(g_perf.refill_worker_ns) / 1e6, rq = take(g_perf.refill_queued),
                ra = take(g_perf.refill_applied), rs = take(g_perf.refill_stale), ro = take(g_perf.refill_overbudget);
-  char line[800];
+  char line[900];
   snprintf(line, sizeof(line),
            "[gpu-perf] ml1254 %.0f frames in %.0f ms (%.1f fps): GPU busy %.0f ms = %.0f%% (%.1f ms/frame), "
            "%.1f cmdbufs/frame | readback Map waits %.2f/frame, %.1f ms/frame (%.2f/frame on unsubmitted work) | "
@@ -258,6 +416,10 @@ CommandQueue::AccountGpuTime(obj_handle_t cmdbuf, uint64_t frame) {
            wall_ms > 0 ? busy_ms * 100.0 / wall_ms : 0.0, busy_ms / frames, perf_.cmdbufs / frames, waits / frames,
            wait_ms / frames, unsubmitted / frames, pe / frames, po / frames, draws / frames, tess / frames, gs / frames,
            dec_ms / frames, dec_ms, refill_ms / frames, rw_ms / frames, rq, ra, rs, ro);
+  if (parked > 0) {   /* madeira-bcd d11-query-park-v1: the line is as before unless MADEIRA_D3D11_QUERY_PARK parked a poll */
+    const size_t used = __builtin_strlen(line);
+    snprintf(line + used, sizeof(line) - used, " | parked event polls/frame %.1f, %.2f ms/frame", parked / frames, park_ms / frames);
+  }
   ERR(line);
   perf_.window_frame = frame;
   perf_.window_start = perf_.last_end;

@@ -81,6 +81,7 @@ private:
   WMTColorSpace colorspace_ = WMTColorSpaceSRGB;
   WMTHDRMetadata hdr_metadata_;
   bool has_hdr_metadata_ = false;
+  bool hdr_metadata_dirty_ = false;
   WMTPixelFormat source_format_ = WMTPixelFormatInvalid;
   uint64_t display_setting_version_ = 0;
   WMTColorSpace display_colorspace_ = WMTColorSpaceSRGB;

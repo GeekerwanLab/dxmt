@@ -11,6 +11,26 @@
 #include <cstdint>
 #include <cfloat>
 #include "dxmt_mem_census.hpp"
+#include "util_env.hpp"
+#include <cstdio>
+
+/* madeira-bcd: DXMT fault info -- env.MADEIRA_DXMT_FAULT_INFO = 1 labels every
+ * encoder (tools/patch-dxmt-d3d11-fault-info.py); off, nothing is labelled. */
+static bool
+madeira_fault_info_on() {
+  static const bool on = dxmt::env::getEnvVar("MADEIRA_DXMT_FAULT_INFO").starts_with("1");
+  return on;
+}
+
+template <typename Head>
+static unsigned
+madeira_cmd_count(Head *head) {
+  unsigned n = 0;
+  for (auto *c = (wmtcmd_base *)head->next.get_accessible_or_null(); c && n < 1000000;
+       c = (wmtcmd_base *)c->next.get_accessible_or_null())
+    n++;
+  return n;
+}
 #include "config/config.hpp"   /* ml754 */
 #include "util_madeira_switch.hpp"
 #include <algorithm>
@@ -208,7 +228,12 @@ ArgumentEncodingContext::encodeConstantBuffers(const MTL_SHADER_REFLECTION *refl
       auto &cbuf = cbuf_[slot];
       if (!cbuf.buffer.ptr()) {
         encoded_buffer[arg.StructurePtrOffset] = dummy_cbuffer_info_.gpu_address;
-        makeResident<stage, kind>(dummy_cbuffer_, GetResidencyMask<kind>(stage, true, false));
+        DXMT_RESOURCE_RESIDENCY dummy_req = GetResidencyMask<kind>(stage, true, false);
+        if (CheckResourceResidency(
+                dummy_cbuffer_residency_, currentEncoder()->id, dummy_req, stage == PipelineStage::Compute
+            )) {
+          makeResident<stage, kind>(dummy_cbuffer_, dummy_req);
+        }
         continue;
       }
       auto argbuf = cbuf.buffer;
@@ -533,6 +558,253 @@ ArgumentEncodingContext::clearDepthStencil(
 }
 
 void
+ArgumentEncodingContext::discardTexture(
+    Rc<Texture> &&texture, unsigned viewId, uint8_t dsv_planar, uint32_t array_length, uint32_t width,
+    uint32_t height, bool whole_resource
+) {
+  assert(!encoder_current);
+  auto encoder_info = allocate<DiscardEncoderData>();
+  encoder_info->type = EncoderType::Discard;
+  encoder_info->id = nextEncoderId();
+  encoder_info->discard_dsv = dsv_planar;
+  encoder_info->whole_resource = whole_resource;
+  encoder_info->array_length = array_length;
+  encoder_info->width = width;
+  encoder_info->height = height;
+  encoder_current = encoder_info;
+
+  encoder_info->attachment = access(texture, viewId, DXMT_ENCODER_RESOURCE_ACESS_WRITE);
+
+  endPass();
+}
+
+TextureAllocation *
+ArgumentEncodingContext::ensureNonRenderTextureBacking(TextureAllocation *allocation) {
+  if (!allocation || !allocation->flags().test(TextureAllocationFlag::Memoryless))
+    return allocation;
+  if (allocation->materialized_private.ptr())
+    return allocation->materialized_private.ptr();
+  if (encoder_current) {
+    switch (encoder_current->type) {
+    case EncoderType::Render:
+    case EncoderType::Clear:
+    case EncoderType::Resolve:
+    case EncoderType::Discard:
+      return allocation;
+    default:
+      break;
+    }
+  }
+  return materializeMemorylessAllocation(allocation, true);
+}
+
+TextureAllocation *
+ArgumentEncodingContext::materializeMemorylessAllocation(TextureAllocation *old_alloc, bool needs_zero_init) {
+  if (!old_alloc)
+    return nullptr;
+  if (old_alloc->materialized_private.ptr())
+    return old_alloc->materialized_private.ptr();
+  Texture *tex = old_alloc->descriptor;
+  Rc<TextureAllocation> priv = tex->allocatePrivateFallback(old_alloc->flags());
+  priv->depkey = old_alloc->depkey;
+  old_alloc->materialized_private = priv;
+  if (tex->current() == old_alloc) {
+    tex->rename(Rc(priv));
+  }
+  retainAllocation(priv.ptr());
+  if (needs_zero_init) {
+    pending_zero_inits_.push_back(priv);
+  }
+  static std::atomic<uint32_t> fallback_count{0};
+  const uint32_t n = fallback_count.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (n <= 8 || (n & 63u) == 0) {
+    Logger::info(str::format(
+        "[memoryless] fallback to Private #", n, " ", tex->width(), "x", tex->height(), " fmt=",
+        unsigned(tex->pixelFormat()), " samples=", tex->sampleCount(), needs_zero_init ? " (zero-init)" : ""
+    ));
+  }
+  return priv.ptr();
+}
+
+void
+ArgumentEncodingContext::validateAndMaterializeMemoryless(
+    WMT::CommandBuffer cmdbuf, EncoderData **encoders, unsigned encoder_count
+) {
+  static_assert(WMTLoadActionDontCare == static_cast<int>(opt::AttachmentLoad::DontCare));
+  static_assert(WMTLoadActionLoad == static_cast<int>(opt::AttachmentLoad::Load));
+  static_assert(WMTLoadActionClear == static_cast<int>(opt::AttachmentLoad::Clear));
+  static_assert(WMTStoreActionDontCare == static_cast<int>(opt::AttachmentStore::DontCare));
+  static_assert(WMTStoreActionStore == static_cast<int>(opt::AttachmentStore::Store));
+  static_assert(WMTStoreActionMultisampleResolve == static_cast<int>(opt::AttachmentStore::MultisampleResolve));
+  static_assert(
+      WMTStoreActionStoreAndMultisampleResolve == static_cast<int>(opt::AttachmentStore::StoreAndMultisampleResolve)
+  );
+  static_assert(WMTStoreActionUnknown == static_cast<int>(opt::AttachmentStore::Unknown));
+
+  bool any_materialized = !pending_zero_inits_.empty();
+
+  auto check_render_attachment = [&](TextureViewRef &ref, WMTLoadAction load, WMTStoreAction store, bool has_resolve) {
+    if (!ref)
+      return;
+    TextureAllocation *alloc = ref->allocation;
+    if (!alloc || !alloc->flags().test(TextureAllocationFlag::Memoryless))
+      return;
+    if (alloc->materialized_private.ptr()) {
+      any_materialized = true;
+      return;
+    }
+    const auto load_opt = static_cast<opt::AttachmentLoad>(load);
+    const auto store_opt = static_cast<opt::AttachmentStore>(store);
+    if (!opt::ValidateMemorylessRenderPassUsage(load_opt, store_opt, has_resolve)) {
+      materializeMemorylessAllocation(alloc, opt::NeedsZeroInitOnMaterialize(load_opt, false));
+      any_materialized = true;
+    }
+  };
+
+  auto force_materialize_ref = [&](TextureViewRef &ref, bool needs_zero) {
+    if (!ref)
+      return;
+    TextureAllocation *alloc = ref->allocation;
+    if (!alloc || !alloc->flags().test(TextureAllocationFlag::Memoryless))
+      return;
+    if (!alloc->materialized_private.ptr()) {
+      materializeMemorylessAllocation(alloc, needs_zero);
+    }
+    any_materialized = true;
+  };
+
+  // Pass 1: validate every remaining encoder in execution order BEFORE encoding to Metal.
+  for (unsigned idx = 0; idx < encoder_count; ++idx) {
+    EncoderData *cur = encoders[idx];
+    switch (cur->type) {
+    case EncoderType::Render: {
+      auto *r = static_cast<RenderEncoderData *>(cur);
+      for (unsigned i = 0; i < r->render_target_count; ++i) {
+        auto &c = r->colors[i];
+        check_render_attachment(c.attachment, c.load_action, c.store_action, bool(c.resolve_attachment));
+        force_materialize_ref(c.resolve_attachment, false);
+      }
+      check_render_attachment(r->depth.attachment, r->depth.load_action, r->depth.store_action, false);
+      check_render_attachment(r->stencil.attachment, r->stencil.load_action, r->stencil.store_action, false);
+      break;
+    }
+    case EncoderType::Clear: {
+      auto *c = static_cast<ClearEncoderData *>(cur);
+      bool partial_clear = false;
+      if (c->clear_dsv && c->attachment && c->attachment->allocation) {
+        partial_clear = (c->clear_dsv != DepthStencilPlanarFlags(c->attachment->allocation->descriptor->pixelFormat()));
+      }
+      force_materialize_ref(c->attachment, partial_clear);
+      break;
+    }
+    case EncoderType::Resolve: {
+      auto *r = static_cast<ResolveEncoderData *>(cur);
+      force_materialize_ref(r->src, true);
+      force_materialize_ref(r->dst, false);
+      break;
+    }
+    case EncoderType::StretchBlit: {
+      auto *s = static_cast<StretchBlitEncoderData *>(cur);
+      force_materialize_ref(s->src, true);
+      force_materialize_ref(s->dst, true);
+      break;
+    }
+    default:
+      break;
+    }
+  }
+
+  // Pass 2: rewrite all views referencing any materialized allocation so every
+  // encoder in this chunk targets the exact same Private backing texture.
+  if (any_materialized) {
+    auto rewrite_ref = [](TextureViewRef &ref) {
+      if (!ref || !ref->allocation)
+        return;
+      TextureAllocation *priv = ref->allocation->materialized_private.ptr();
+      if (!priv)
+        return;
+      ref = priv->descriptor->view(ref->key, priv);
+    };
+    for (unsigned idx = 0; idx < encoder_count; ++idx) {
+      EncoderData *cur = encoders[idx];
+      switch (cur->type) {
+      case EncoderType::Render: {
+        auto *r = static_cast<RenderEncoderData *>(cur);
+        for (unsigned i = 0; i < r->render_target_count; ++i) {
+          rewrite_ref(r->colors[i].attachment);
+          rewrite_ref(r->colors[i].resolve_attachment);
+        }
+        rewrite_ref(r->depth.attachment);
+        rewrite_ref(r->stencil.attachment);
+        break;
+      }
+      case EncoderType::Clear:
+        rewrite_ref(static_cast<ClearEncoderData *>(cur)->attachment);
+        break;
+      case EncoderType::Resolve:
+        rewrite_ref(static_cast<ResolveEncoderData *>(cur)->src);
+        rewrite_ref(static_cast<ResolveEncoderData *>(cur)->dst);
+        break;
+      case EncoderType::StretchBlit:
+        rewrite_ref(static_cast<StretchBlitEncoderData *>(cur)->src);
+        rewrite_ref(static_cast<StretchBlitEncoderData *>(cur)->dst);
+        break;
+      case EncoderType::Discard:
+        rewrite_ref(static_cast<DiscardEncoderData *>(cur)->attachment);
+        break;
+      default:
+        break;
+      }
+    }
+  }
+
+  // Pass 3: zero-initialize newly materialized textures whose first use reads
+  // prior contents (LoadActionLoad / Blit / Resolve), preserving D3D11 semantics.
+  if (!pending_zero_inits_.empty()) {
+    for (auto &priv : pending_zero_inits_) {
+      Texture *tex = priv->descriptor;
+      WMTRenderPassInfo info;
+      WMT::InitializeRenderPassInfo(info);
+      const uint8_t dsv_flags = DepthStencilPlanarFlags(tex->pixelFormat());
+      if (dsv_flags) {
+        if (dsv_flags & 1) {
+          info.depth.texture = priv->texture();
+          info.depth.load_action = WMTLoadActionClear;
+          info.depth.store_action = WMTStoreActionStore;
+          info.depth.clear_depth = 0.0f;
+        }
+        if (dsv_flags & 2) {
+          info.stencil.texture = priv->texture();
+          info.stencil.load_action = WMTLoadActionClear;
+          info.stencil.store_action = WMTStoreActionStore;
+          info.stencil.clear_stencil = 0;
+        }
+      } else {
+        info.colors[0].texture = priv->texture();
+        info.colors[0].load_action = WMTLoadActionClear;
+        info.colors[0].store_action = WMTStoreActionStore;
+        info.colors[0].clear_color = {0.0, 0.0, 0.0, 0.0};
+      }
+      info.render_target_width = tex->width();
+      info.render_target_height = tex->height();
+      const auto type = tex->textureType();
+      const bool is_layered = (type == WMTTextureType2DArray || type == WMTTextureType2DMultisampleArray ||
+                               type == WMTTextureTypeCube || type == WMTTextureTypeCubeArray ||
+                               type == WMTTextureType3D);
+      info.render_target_array_length = !is_layered ? 0
+          : (type == WMTTextureType3D ? tex->depth()
+             : ((type == WMTTextureTypeCube || type == WMTTextureTypeCubeArray)
+                    ? tex->arrayLength(Texture::fullView)
+                    : tex->arrayLength()));
+      auto encoder = cmdbuf.renderCommandEncoder(info);
+      encoder.setLabel(WMT::String::string("MemorylessFallbackZeroInit", WMTUTF8StringEncoding));
+      encoder.endEncoding();
+    }
+    pending_zero_inits_.clear();
+  }
+}
+
+void
 ArgumentEncodingContext::resolveTexture(
     Rc<Texture> &&src, TextureViewKey src_view, Rc<Texture> &&dst, TextureViewKey dst_view,
     WMT::RenderPipelineState pso, std::optional<WMTScissorRect> src_rect, WMTOrigin dst_origin,
@@ -650,17 +922,20 @@ ArgumentEncodingContext::optimizeTextureForGPUAccess(const Rc<Texture> &texture,
 }
 
 void
-ArgumentEncodingContext::present(Rc<Texture> &texture, Rc<Presenter> &presenter, double after, DXMTPresentMetadata metadata) {
+ArgumentEncodingContext::present(Rc<Texture> &texture, Rc<Presenter> &presenter, double after, DXMTPresentMetadata metadata,
+                                 bool madeira_made) {
   assert(!encoder_current);
+  auto *alloc = ensureNonRenderTextureBacking(texture->current());
   auto encoder_info = allocate<PresentData>();
   encoder_info->type = EncoderType::Present;
   encoder_info->id = nextEncoderId();
-  encoder_info->backbuffer = texture->current()->texture();
+  encoder_info->backbuffer = alloc->texture();
   encoder_info->presenter = presenter;
   encoder_info->after = after;
   encoder_info->metadata = metadata;
+  encoder_info->madeira_made = madeira_made;   /* madeira-bcd frames made */
 
-  encoder_info->tex_read.add(texture->current()->depkey);
+  encoder_info->tex_read.add(alloc->depkey);
 
   encoder_current = encoder_info;
   endPass();
@@ -669,15 +944,17 @@ ArgumentEncodingContext::present(Rc<Texture> &texture, Rc<Presenter> &presenter,
 void
 ArgumentEncodingContext::upscale(Rc<Texture> &texture, Rc<Texture> &upscaled, WMT::Reference<WMT::FXSpatialScaler> &scaler) {
   assert(!encoder_current);
+  auto *in_alloc = ensureNonRenderTextureBacking(texture->current());
+  auto *out_alloc = ensureNonRenderTextureBacking(upscaled->current());
   auto encoder_info = allocate<SpatialUpscaleData>();
   encoder_info->type = EncoderType::SpatialUpscale;
   encoder_info->id = nextEncoderId();
-  encoder_info->backbuffer = texture->current()->texture();
-  encoder_info->upscaled = upscaled->current()->texture();
+  encoder_info->backbuffer = in_alloc->texture();
+  encoder_info->upscaled = out_alloc->texture();
   encoder_info->scaler = scaler;
 
-  encoder_info->tex_read.add(texture->current()->depkey);
-  encoder_info->tex_write.add(upscaled->current()->depkey);
+  encoder_info->tex_read.add(in_alloc->depkey);
+  encoder_info->tex_write.add(out_alloc->depkey);
 
   encoder_current = encoder_info;
   endPass();
@@ -689,23 +966,28 @@ ArgumentEncodingContext::upscaleTemporal(
     Rc<Texture> &exposure, WMT::Reference<WMT::FXTemporalScaler> &scaler, const WMTFXTemporalScalerProps &props
 ) {
   assert(!encoder_current);
+  auto *in_alloc = ensureNonRenderTextureBacking(input->current());
+  auto *out_alloc = ensureNonRenderTextureBacking(output->current());
+  auto *depth_alloc = ensureNonRenderTextureBacking(depth->current());
+  auto *mv_alloc = ensureNonRenderTextureBacking(motion_vector->current());
   auto encoder_info = allocate<TemporalUpscaleData>();
   encoder_info->type = EncoderType::TemporalUpscale;
   encoder_info->id = nextEncoderId();
-  encoder_info->input = input->current()->texture();
-  encoder_info->output = output->current()->texture();
-  encoder_info->depth = depth->current()->texture();
-  encoder_info->motion_vector = motion_vector->view(mvViewId).texture;
+  encoder_info->input = in_alloc->texture();
+  encoder_info->output = out_alloc->texture();
+  encoder_info->depth = depth_alloc->texture();
+  encoder_info->motion_vector = motion_vector->view(mvViewId, mv_alloc).texture;
   encoder_info->scaler = scaler;
   encoder_info->props = props;
 
-  encoder_info->tex_read.add(input->current()->depkey);
-  encoder_info->tex_read.add(depth->current()->depkey);
-  encoder_info->tex_read.add(motion_vector->current()->depkey);
-  encoder_info->tex_write.add(output->current()->depkey);
+  encoder_info->tex_read.add(in_alloc->depkey);
+  encoder_info->tex_read.add(depth_alloc->depkey);
+  encoder_info->tex_read.add(mv_alloc->depkey);
+  encoder_info->tex_write.add(out_alloc->depkey);
   if(exposure) {
-    encoder_info->exposure = exposure->current()->texture();
-    encoder_info->tex_read.add(exposure->current()->depkey);
+    auto *exp_alloc = ensureNonRenderTextureBacking(exposure->current());
+    encoder_info->exposure = exp_alloc->texture();
+    encoder_info->tex_read.add(exp_alloc->depkey);
   } else {
     encoder_info->exposure = nullptr;
   }
@@ -796,13 +1078,82 @@ ArgumentEncodingContext::startRenderPass(
 
   currentFrameStatistics().render_pass_count++;
 
+  state_dedup_cache_.ResetRender();
   vro_state_.beginEncoder();
 
   return encoder_info;
 }
 
+bool
+ArgumentEncodingContext::OptStateDedupEnabled() noexcept {
+  static const bool enabled = [] {
+    const std::string v = env::getEnvVar("DXMT_OPT_STATE_DEDUP");
+    if (v == "0" || v == "false" || v == "off")
+      return false;
+    return true;
+  }();
+  return enabled;
+}
+
+bool
+ArgumentEncodingContext::OptEncoderMergeEnabled() noexcept {
+  static const bool enabled = [] {
+    const std::string v = env::getEnvVar("DXMT_OPT_ENCODER_MERGE");
+    if (v == "0" || v == "false" || v == "off")
+      return false;
+    return true;
+  }();
+  return enabled;
+}
+
+void
+ArgumentEncodingContext::setRenderPipelineState(WMT::RenderPipelineState pso) {
+  if (!state_dedup_cache_.ShouldEmitRenderPso(OptStateDedupEnabled(), uint64_t(pso.handle)))
+    return;
+  auto &cmd = encodeRenderCommand<wmtcmd_render_setpso>();
+  cmd.type = WMTRenderCommandSetPSO;
+  cmd.pso = pso;
+}
+
+void
+ArgumentEncodingContext::setDepthStencilState(WMT::DepthStencilState dsso, uint32_t stencil_ref) {
+  if (!state_dedup_cache_.ShouldEmitDepthStencil(OptStateDedupEnabled(), uint64_t(dsso.handle), stencil_ref))
+    return;
+  auto &cmd = encodeRenderCommand<wmtcmd_render_setdsso>();
+  cmd.type = WMTRenderCommandSetDSSO;
+  cmd.dsso = dsso;
+  cmd.stencil_ref = stencil_ref;
+}
+
+void
+ArgumentEncodingContext::setBlendFactorAndStencilRef(float r, float g, float b, float a, uint32_t stencil_ref) {
+  const float rgba[4] = {r, g, b, a};
+  if (!state_dedup_cache_.ShouldEmitBlendFactorAndStencilRef(OptStateDedupEnabled(), rgba, stencil_ref))
+    return;
+  auto &cmd = encodeRenderCommand<wmtcmd_render_setblendcolor>();
+  cmd.type = WMTRenderCommandSetBlendFactorAndStencilRef;
+  cmd.red = r;
+  cmd.green = g;
+  cmd.blue = b;
+  cmd.alpha = a;
+  cmd.stencil_ref = stencil_ref;
+}
+
+void
+ArgumentEncodingContext::setComputePipelineState(WMT::ComputePipelineState pso, const WMTSize &threadgroup_size) {
+  if (!state_dedup_cache_.ShouldEmitComputePso(
+          OptStateDedupEnabled(), uint64_t(pso.handle), threadgroup_size.width, threadgroup_size.height,
+          threadgroup_size.depth
+      ))
+    return;
+  auto &cmd = encodeComputeCommand<wmtcmd_compute_setpso>();
+  cmd.type = WMTComputeCommandSetPSO;
+  cmd.pso = pso;
+  cmd.threadgroup_size = threadgroup_size;
+}
+
 EncoderData *
-ArgumentEncodingContext::startComputePass(uint64_t encoder_argbuf_size) {
+ArgumentEncodingContext::startComputePass(uint64_t encoder_argbuf_size, bool concurrent) {
   assert(!encoder_current);
   auto encoder_info = allocate<ComputeEncoderData>();
   encoder_info->type = EncoderType::Compute;
@@ -817,11 +1168,14 @@ ArgumentEncodingContext::startComputePass(uint64_t encoder_argbuf_size) {
   auto [gpu_buffer_contents, gpu_buffer_, offset] = queue_.AllocateArgumentBuffer(seq_id_, encoder_argbuf_size);
 #endif
   encoder_info->allocated_argbuf = gpu_buffer_;
+  encoder_info->tail_argbuf = gpu_buffer_;
   encoder_info->allocated_argbuf_offset = offset;
   encoder_info->allocated_argbuf_mapping = gpu_buffer_contents;
+  encoder_info->concurrent = concurrent;
   encoder_current = encoder_info;
 
   currentFrameStatistics().compute_pass_count++;
+  state_dedup_cache_.ResetCompute();
 
   return encoder_info;
 }
@@ -918,6 +1272,28 @@ settleEmptyQueries() {
   return enabled;
 }
 
+static bool
+OptResolveOptEnabled() {
+  static const bool enabled = [] {
+    const std::string v = env::getEnvVar("DXMT_OPT_RESOLVE_OPT");
+    if (v == "0" || v == "false" || v == "off")
+      return false;
+    return true;
+  }();
+  return enabled;
+}
+
+static bool
+OptResolveFuseEnabled() noexcept {
+  static const bool enabled = [] {
+    const std::string v = env::getEnvVar("DXMT_OPT_RESOLVE_FUSE");
+    if (v == "0" || v == "false" || v == "off")
+      return false;
+    return true;
+  }();
+  return enabled;
+}
+
 std::unique_ptr<VisibilityResultReadback>
 ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId, uint64_t event_seq_id) {
   assert(!encoder_current);
@@ -961,6 +1337,8 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
       }
     }
   }
+
+  validateAndMaterializeMemoryless(cmdbuf, encoders, encoder_count);
 
   std::unique_ptr<VisibilityResultReadback> visibility_readback {};
 
@@ -1056,6 +1434,14 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
       }
       auto gpu_buffer_ = data->allocated_argbuf;
       auto encoder = cmdbuf.renderCommandEncoder(render_pass_info);
+      if (madeira_fault_info_on()) {   /* madeira-bcd: DXMT fault info */
+        char label[160];
+        snprintf(label, sizeof label, "rp#%llu %ux%u cmds=%u gs=%d ts=%d gs_tasks=%u ts_tasks=%u",
+                 (unsigned long long)seq_id_, data->render_target_width, data->render_target_height,
+                 madeira_cmd_count(&data->cmd_head), (int)data->use_geometry, (int)data->use_tessellation,
+                 (unsigned)data->gs_arg_marshal_tasks.size(), (unsigned)data->ts_arg_marshal_tasks.size());
+        encoder.setLabel(WMT::String::string(label, WMTUTF8StringEncoding));
+      }
       encoder.setVertexBuffer(gpu_buffer_, 0, 16);
       encoder.setVertexBuffer(gpu_buffer_, 0, 29);
       encoder.setVertexBuffer(gpu_buffer_, 0, 30);
@@ -1167,7 +1553,13 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
     }
     case EncoderType::Compute: {
       auto data = static_cast<ComputeEncoderData *>(current);
-      auto encoder = cmdbuf.computeCommandEncoder(false);
+      auto encoder = cmdbuf.computeCommandEncoder(data->concurrent);
+      if (madeira_fault_info_on()) {   /* madeira-bcd: DXMT fault info */
+        char label[96];
+        snprintf(label, sizeof label, "cs#%llu cmds=%u", (unsigned long long)seq_id_,
+                 madeira_cmd_count(&data->cmd_head));
+        encoder.setLabel(WMT::String::string(label, WMTUTF8StringEncoding));
+      }
       struct wmtcmd_compute_setbuffer setcmd;
       setcmd.type = WMTComputeCommandSetBuffer;
       setcmd.next.set(nullptr);
@@ -1185,6 +1577,12 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
     case EncoderType::Blit: {
       auto data = static_cast<BlitEncoderData *>(current);
       auto encoder = cmdbuf.blitCommandEncoder();
+      if (madeira_fault_info_on()) {   /* madeira-bcd: DXMT fault info */
+        char label[96];
+        snprintf(label, sizeof label, "blit#%llu cmds=%u", (unsigned long long)seq_id_,
+                 madeira_cmd_count(&data->cmd_head));
+        encoder.setLabel(WMT::String::string(label, WMTUTF8StringEncoding));
+      }
       encoder.encodeCommands(&data->cmd_head);
       encoder.endEncoding();
       data->~BlitEncoderData();
@@ -1208,6 +1606,18 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
        * discriminate. */
       (void)data->after;
       /* nil drawable = RAW-mode frame skip (mailbox) — nothing to present */
+      if (drawable && data->madeira_made) {
+        /* madeira-bcd frames made (tools/patch-dxmt-frames-made.py): this present is a frame frame generation made; winemetal counts it
+         * into the app's ring of frames made instead of the frame ring (MadeiraCtl op 31, on this thread, right before the present) */
+        struct madeira_ctl_args made_args = {};
+        made_args.op = 31;
+        MadeiraCtl(&made_args);
+        static bool made_said = false;
+        if (!made_said) {
+          made_said = true;
+          WARN("[frames-made] madeira-bcd: frames made by frame generation are counted apart from the game's (the HUD's \"+N\")");
+        }
+      }
       if (drawable)
         cmdbuf.presentDrawable(drawable);
       data->~PresentData();
@@ -1363,11 +1773,16 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
         break;
       }
       {
+        const bool src_memoryless =
+            data->src.ptr() && data->src->allocation &&
+            data->src->allocation->flags().test(TextureAllocationFlag::Memoryless);
         WMTRenderPassInfo info;
         WMT::InitializeRenderPassInfo(info);
         info.colors[0].texture = data->src.texture();
         info.colors[0].load_action = WMTLoadActionLoad;
-        info.colors[0].store_action = WMTStoreActionStoreAndMultisampleResolve;
+        info.colors[0].store_action = static_cast<WMTStoreAction>(
+            opt::ResolveStoreAction(OptResolveOptEnabled(), src_memoryless, data->discard_src)
+        );
         info.colors[0].resolve_texture = data->dst.texture();
 
         auto encoder = cmdbuf.renderCommandEncoder(info);
@@ -1453,6 +1868,10 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
       data->~TemporalUpscaleData();
       break;
     }
+    case EncoderType::Discard: {
+      static_cast<DiscardEncoderData *>(current)->~DiscardEncoderData();
+      break;
+    }
     default:
       break;
     }
@@ -1488,6 +1907,54 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
   if (latter->type == EncoderType::WaitForEvent)
     return DXMT_ENCODER_LIST_OP_SYNCHRONIZE;
 
+  if (former->type == EncoderType::Resolve) {
+    auto *res = reinterpret_cast<ResolveEncoderData *>(former);
+    if (!res->pso && !res->is_depth && res->src && res->src->allocation) {
+      if (!latter->tex_read.isDisjointWith(res->tex_read)) {
+        res->src_read_after = true;
+      }
+      if (latter->type == EncoderType::Clear) {
+        auto *clr = reinterpret_cast<ClearEncoderData *>(latter);
+        auto *desc = res->src->allocation->descriptor;
+        if (!clr->clear_dsv && clr->attachment && clr->attachment == res->src &&
+            clr->attachment->allocation == res->src->allocation && desc &&
+            !res->src_read_after && clr->width == desc->width(res->src->key) &&
+            clr->height == desc->height(res->src->key) && clr->array_length == desc->arrayLength()) {
+          res->discard_src = true;
+        }
+      } else if (latter->type == EncoderType::Discard) {
+        auto *dsc = reinterpret_cast<DiscardEncoderData *>(latter);
+        auto *desc = res->src->allocation->descriptor;
+        if (!dsc->discard_dsv && dsc->attachment && dsc->attachment->allocation == res->src->allocation &&
+            !res->src_read_after) {
+          if (dsc->whole_resource ||
+              (dsc->attachment == res->src && desc && dsc->width == desc->width(res->src->key) &&
+               dsc->height == desc->height(res->src->key) && dsc->array_length == desc->arrayLength())) {
+            res->discard_src = true;
+          }
+        }
+      } else if (latter->type == EncoderType::Render) {
+        auto *ren = reinterpret_cast<RenderEncoderData *>(latter);
+        auto *desc = res->src->allocation->descriptor;
+        for (unsigned k = 0; k < ren->render_target_count; ++k) {
+          auto &c = ren->colors[k];
+          if (!c.attachment || c.attachment->allocation != res->src->allocation)
+            continue;
+          if (c.load_action == WMTLoadActionLoad) {
+            res->src_read_after = true;
+          } else if (
+              !res->src_read_after && c.attachment == res->src && !c.level && !c.slice && !c.depth_plane && desc &&
+              ren->render_target_width == desc->width(res->src->key) &&
+              ren->render_target_height == desc->height(res->src->key) &&
+              ren->render_target_array_length == desc->arrayLength()
+          ) {
+            res->discard_src = true;
+          }
+        }
+      }
+    }
+  }
+
   while (former->type != latter->type) {
     if (former->type == EncoderType::Clear && latter->type == EncoderType::Render) {
       auto render = reinterpret_cast<RenderEncoderData *>(latter);
@@ -1501,7 +1968,10 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
           if (depth_attachment->load_action == WMTLoadActionLoad) {
             depth_attachment->clear_depth = clear->depth_stencil.first;
             depth_attachment->load_action = WMTLoadActionClear;
-            depth_attachment->store_action = WMTStoreActionStore;
+            // Preserve StoreActionDontCare if a subsequent Clear/Discard already
+            // proved the post-pass depth contents are dead during backward optimization.
+            if (depth_attachment->store_action != WMTStoreActionDontCare)
+              depth_attachment->store_action = WMTStoreActionStore;
             render->tex_write.merge(clear->tex_write);
           }
           clear->clear_dsv &= ~1;
@@ -1510,7 +1980,8 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
           if (stencil_attachment->load_action == WMTLoadActionLoad) {
             stencil_attachment->clear_stencil = clear->depth_stencil.second;
             stencil_attachment->load_action = WMTLoadActionClear;
-            stencil_attachment->store_action = WMTStoreActionStore;
+            if (stencil_attachment->store_action != WMTStoreActionDontCare)
+              stencil_attachment->store_action = WMTStoreActionStore;
             render->tex_write.merge(clear->tex_write);
           }
           clear->clear_dsv &= ~2;
@@ -1544,54 +2015,168 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
       auto render = reinterpret_cast<RenderEncoderData *>(former);
       auto clear = reinterpret_cast<ClearEncoderData *>(latter);
 
-      // MADEIRA (ml1190): DXMT_CLEAR_DISCARD_STORE is a Madeira switch
-      // (util_madeira_switch.hpp), on by default only in the i386 build.
+      // MADEIRA (ml1190) + GLaDiOS iOS TBDR: default ON on DXMT_IOS
+      // (DXMT_CLEAR_DISCARD_STORE=0 disables).
       static const bool discardColor = [] {
+#ifdef DXMT_IOS
+        const std::string v = env::getEnvVar("DXMT_CLEAR_DISCARD_STORE");
+        const bool enabled = !(v == "0" || v == "false" || v == "off");
+#else
         const bool enabled = madeiraSwitch("DXMT_CLEAR_DISCARD_STORE");
+#endif
         if (enabled)
           Logger::info("[clear-store] ml1190 enabled (DXMT_CLEAR_DISCARD_STORE=0 disables)");
         return enabled;
       }();
       // A full clear makes the preceding color store dead. Keep dependency
       // tracking intact, and only match the exact view and covered subresource.
-      // Resolve stores and partial clears must retain their original behavior.
+      // For resolved MSAA attachments, drop the MSAA store while preserving the
+      // hardware resolve (StoreAndMultisampleResolve -> MultisampleResolve).
       if (discardColor && !clear->clear_dsv && clear->attachment &&
           clear->array_length == render->render_target_array_length &&
           clear->width == render->render_target_width && clear->height == render->render_target_height) {
         for (unsigned i = 0; i < render->render_target_count; ++i) {
           auto &color = render->colors[i];
-          if (color.attachment == clear->attachment && !color.level && !color.slice && !color.depth_plane &&
-              !color.resolve_attachment && color.store_action == WMTStoreActionStore) {
-            color.store_action = WMTStoreActionDontCare;
-            static std::atomic<uint64_t> saved{0};
-            const auto total = saved.fetch_add(1, std::memory_order_relaxed) + 1;
-            if (total <= 4 || !(total % 4096))
-              Logger::warn(str::format("[clear-store] ml1190 overwritten color stores skipped=", total));
+          if (color.attachment == clear->attachment && !color.level && !color.slice && !color.depth_plane) {
+            const auto demoted = static_cast<WMTStoreAction>(opt::DemoteStoreActionOnOverwrite(
+                static_cast<opt::AttachmentStore>(color.store_action), bool(color.resolve_attachment)
+            ));
+            if (demoted != color.store_action) {
+              color.store_action = demoted;
+              static std::atomic<uint64_t> saved{0};
+              const auto total = saved.fetch_add(1, std::memory_order_relaxed) + 1;
+              if (total <= 4 || !(total % 4096))
+                Logger::warn(str::format("[clear-store] ml1190 overwritten color stores skipped=", total));
+            }
           }
         }
       }
 
       // DontCare can be used because it's going to be cleared anyway
       // just keep in mind DontCare != DontStore
-      if (clear->clear_dsv & 1 && render->depth.attachment == clear->attachment)
-        render->depth.store_action = WMTStoreActionDontCare;
-      if (clear->clear_dsv & 2 && render->stencil.attachment == clear->attachment)
-        render->stencil.store_action = WMTStoreActionDontCare;
+      if (clear->clear_dsv && clear->array_length == render->render_target_array_length &&
+          clear->width == render->render_target_width && clear->height == render->render_target_height) {
+        if ((clear->clear_dsv & 1) && render->depth.attachment == clear->attachment && !render->depth.level &&
+            !render->depth.slice && !render->depth.depth_plane)
+          render->depth.store_action = static_cast<WMTStoreAction>(
+              opt::DemoteStoreActionOnOverwrite(static_cast<opt::AttachmentStore>(render->depth.store_action), false)
+          );
+        if ((clear->clear_dsv & 2) && render->stencil.attachment == clear->attachment && !render->stencil.level &&
+            !render->stencil.slice && !render->stencil.depth_plane)
+          render->stencil.store_action = static_cast<WMTStoreAction>(
+              opt::DemoteStoreActionOnOverwrite(static_cast<opt::AttachmentStore>(render->stencil.store_action), false)
+          );
+      }
+    }
+    if (former->type == EncoderType::Render && latter->type == EncoderType::Discard) {
+      auto render = reinterpret_cast<RenderEncoderData *>(former);
+      auto discard = reinterpret_cast<DiscardEncoderData *>(latter);
+      auto matches_view = [&](const TextureViewRef &att, uint16_t level, uint16_t slice, uint32_t depth_plane) {
+        if (!att || !discard->attachment)
+          return false;
+        if (discard->whole_resource)
+          return att->allocation == discard->attachment->allocation;
+        return att == discard->attachment && !level && !slice && !depth_plane &&
+               discard->array_length == render->render_target_array_length &&
+               discard->width == render->render_target_width && discard->height == render->render_target_height;
+      };
+      if (discard->discard_dsv) {
+        if ((discard->discard_dsv & 1) &&
+            matches_view(render->depth.attachment, render->depth.level, render->depth.slice, render->depth.depth_plane)) {
+          render->depth.store_action = static_cast<WMTStoreAction>(
+              opt::DemoteStoreActionOnOverwrite(static_cast<opt::AttachmentStore>(render->depth.store_action), false)
+          );
+        }
+        if ((discard->discard_dsv & 2) &&
+            matches_view(
+                render->stencil.attachment, render->stencil.level, render->stencil.slice, render->stencil.depth_plane
+            )) {
+          render->stencil.store_action = static_cast<WMTStoreAction>(
+              opt::DemoteStoreActionOnOverwrite(static_cast<opt::AttachmentStore>(render->stencil.store_action), false)
+          );
+        }
+      } else {
+        for (unsigned i = 0; i < render->render_target_count; ++i) {
+          auto &color = render->colors[i];
+          if (matches_view(color.attachment, color.level, color.slice, color.depth_plane)) {
+            color.store_action = static_cast<WMTStoreAction>(opt::DemoteStoreActionOnOverwrite(
+                static_cast<opt::AttachmentStore>(color.store_action), bool(color.resolve_attachment)
+            ));
+          }
+        }
+      }
+      // Discard emits no GPU commands; allow Render to keep checking subsequent
+      // Resolve / Discard / Clear encoders on other attachments (e.g. Discard(DSV)
+      // between Render(MSAA+DSV) and Resolve(MSAA)).
+      return DXMT_ENCODER_LIST_OP_SWAP;
+    }
+    if (former->type == EncoderType::Discard && latter->type == EncoderType::Render) {
+      auto discard = reinterpret_cast<DiscardEncoderData *>(former);
+      auto render = reinterpret_cast<RenderEncoderData *>(latter);
+      auto matches_view = [&](const TextureViewRef &att, uint16_t level, uint16_t slice, uint32_t depth_plane) {
+        if (!att || !discard->attachment)
+          return false;
+        if (discard->whole_resource)
+          return att->allocation == discard->attachment->allocation;
+        return att == discard->attachment && !level && !slice && !depth_plane &&
+               discard->array_length == render->render_target_array_length &&
+               discard->width == render->render_target_width && discard->height == render->render_target_height;
+      };
+      if (discard->discard_dsv) {
+        if ((discard->discard_dsv & 1) &&
+            opt::CanDemoteRenderLoadAfterDiscard(
+                matches_view(
+                    render->depth.attachment, render->depth.level, render->depth.slice, render->depth.depth_plane
+                ),
+                static_cast<opt::AttachmentLoad>(render->depth.load_action), (render->dsv_readonly_flags & 1) != 0
+            )) {
+          render->depth.load_action = WMTLoadActionDontCare;
+        }
+        if ((discard->discard_dsv & 2) &&
+            opt::CanDemoteRenderLoadAfterDiscard(
+                matches_view(
+                    render->stencil.attachment, render->stencil.level, render->stencil.slice, render->stencil.depth_plane
+                ),
+                static_cast<opt::AttachmentLoad>(render->stencil.load_action), (render->dsv_readonly_flags & 2) != 0
+            )) {
+          render->stencil.load_action = WMTLoadActionDontCare;
+        }
+      } else {
+        for (unsigned i = 0; i < render->render_target_count; ++i) {
+          auto &color = render->colors[i];
+          if (opt::CanDemoteRenderLoadAfterDiscard(
+                  matches_view(color.attachment, color.level, color.slice, color.depth_plane),
+                  static_cast<opt::AttachmentLoad>(color.load_action), false
+              )) {
+            color.load_action = WMTLoadActionDontCare;
+          }
+        }
+      }
     }
     if (former->type == EncoderType::Render && latter->type == EncoderType::Resolve) {
       auto render = reinterpret_cast<RenderEncoderData *>(former);
       auto resolve = reinterpret_cast<ResolveEncoderData *>(latter);
-      auto result = isResolveSignatureMatched(render, resolve);
-      if (result.src) {
-        result.src->store_action = WMTStoreActionStoreAndMultisampleResolve;
-        result.src->resolve_attachment = result.dst;
-        render->tex_write.merge(resolve->tex_write);
+      if (OptResolveFuseEnabled()) {
+        auto result = isResolveSignatureMatched(render, resolve);
+        if (result.src && result.dst) {
+          const bool src_memoryless =
+              result.src->attachment && result.src->attachment->allocation &&
+              result.src->attachment->allocation->flags().test(TextureAllocationFlag::Memoryless);
+          result.src->store_action = static_cast<WMTStoreAction>(
+              opt::ResolveStoreAction(OptResolveOptEnabled(), src_memoryless, resolve->discard_src)
+          );
+          result.src->resolve_attachment = result.dst;
+          result.src->resolve_level = 0;
+          result.src->resolve_slice = 0;
+          result.src->resolve_depth_plane = 0;
+          render->tex_write.merge(resolve->tex_write);
 
-        currentFrameStatistics().resolve_pass_optimized++;
-        resolve->~ResolveEncoderData();
-        resolve->next = nullptr;
-        resolve->type = EncoderType::Null;
-        return DXMT_ENCODER_LIST_OP_SWAP; // carry on (RENDER -> RESOLVE -> RESOLVE -> ...)
+          currentFrameStatistics().resolve_pass_optimized++;
+          resolve->~ResolveEncoderData();
+          resolve->next = nullptr;
+          resolve->type = EncoderType::Null;
+          return DXMT_ENCODER_LIST_OP_SWAP; // carry on (RENDER -> RESOLVE -> RESOLVE -> ...)
+        }
       }
     }
     return hasDataDependency(latter, former) ? DXMT_ENCODER_LIST_OP_SYNCHRONIZE : DXMT_ENCODER_LIST_OP_SWAP;
@@ -1617,8 +2202,11 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
       r1->stencil.store_action = r0->stencil.store_action;
 
       if ((void *)r0->cmd_tail != &r0->cmd_head) {
+        const bool r1_empty = ((void *)r1->cmd_tail == &r1->cmd_head);
         r0->cmd_tail->next.set(r1->cmd_head.next.get());
         r1->cmd_head.next.set(r0->cmd_head.next.get());
+        if (r1_empty)
+          r1->cmd_tail = r0->cmd_tail;
         r0->cmd_head.next.set(nullptr);
         r0->cmd_tail = (wmtcmd_base *)&r0->cmd_head;
       }
@@ -1648,6 +2236,125 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
       r0->next = nullptr;
       r0->type = EncoderType::Null;
 
+      return DXMT_ENCODER_LIST_OP_SYNCHRONIZE;
+    }
+
+    // GLaDiOS iOS TBDR: when Clear[k] was already fused into Render[k+1] during
+    // the backward optimizer pass, Render[k-1] sees Render[k+1] directly with
+    // LoadActionClear. Demote dead stores in r0 for attachments unconditionally
+    // overwritten by r1's full-coverage LoadActionClear.
+    const bool same_dims = r0->render_target_width == r1->render_target_width &&
+                           r0->render_target_height == r1->render_target_height &&
+                           r0->render_target_array_length == r1->render_target_array_length;
+    if (same_dims) {
+      if ((r0->dsv_planar_flags & 1) && (r1->dsv_planar_flags & 1) &&
+          opt::CanDemoteRenderStoreToRenderClear(
+              r0->depth.attachment && r0->depth.attachment == r1->depth.attachment,
+              r0->depth.level == r1->depth.level && r0->depth.slice == r1->depth.slice &&
+                  r0->depth.depth_plane == r1->depth.depth_plane,
+              true, static_cast<opt::AttachmentLoad>(r1->depth.load_action), (r1->dsv_readonly_flags & 1) != 0
+          )) {
+        r0->depth.store_action = static_cast<WMTStoreAction>(
+            opt::DemoteStoreActionOnOverwrite(static_cast<opt::AttachmentStore>(r0->depth.store_action), false)
+        );
+      }
+      if ((r0->dsv_planar_flags & 2) && (r1->dsv_planar_flags & 2) &&
+          opt::CanDemoteRenderStoreToRenderClear(
+              r0->stencil.attachment && r0->stencil.attachment == r1->stencil.attachment,
+              r0->stencil.level == r1->stencil.level && r0->stencil.slice == r1->stencil.slice &&
+                  r0->stencil.depth_plane == r1->stencil.depth_plane,
+              true, static_cast<opt::AttachmentLoad>(r1->stencil.load_action), (r1->dsv_readonly_flags & 2) != 0
+          )) {
+        r0->stencil.store_action = static_cast<WMTStoreAction>(
+            opt::DemoteStoreActionOnOverwrite(static_cast<opt::AttachmentStore>(r0->stencil.store_action), false)
+        );
+      }
+      for (unsigned i = 0; i < r0->render_target_count; ++i) {
+        auto &c0 = r0->colors[i];
+        if (!c0.attachment)
+          continue;
+        for (unsigned k = 0; k < r1->render_target_count; ++k) {
+          auto &c1 = r1->colors[k];
+          if (opt::CanDemoteRenderStoreToRenderClear(
+                  c1.attachment == c0.attachment,
+                  c0.level == c1.level && c0.slice == c1.slice && c0.depth_plane == c1.depth_plane, true,
+                  static_cast<opt::AttachmentLoad>(c1.load_action), false
+              )) {
+            c0.store_action = static_cast<WMTStoreAction>(opt::DemoteStoreActionOnOverwrite(
+                static_cast<opt::AttachmentStore>(c0.store_action), bool(c0.resolve_attachment)
+            ));
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  if (former->type == EncoderType::Compute) {
+    auto c0 = reinterpret_cast<ComputeEncoderData *>(former);
+    auto c1 = reinterpret_cast<ComputeEncoderData *>(latter);
+    const bool dep = hasDataDependency(c1, c0);
+    if (opt::CanMergeComputeEncoders(OptEncoderMergeEnabled(), c0->concurrent, c1->concurrent, dep)) {
+      if ((void *)c0->cmd_tail != &c0->cmd_head) {
+        const bool c1_empty = ((void *)c1->cmd_tail == &c1->cmd_head);
+        if (!c1_empty && opt::NeedsComputeArgbufRebind(uint64_t(c0->tail_argbuf.handle), uint64_t(c1->allocated_argbuf.handle))) {
+          auto *rebind29 = static_cast<wmtcmd_compute_setbuffer *>(allocate_cpu_heap(sizeof(wmtcmd_compute_setbuffer), 16));
+          rebind29->type = WMTComputeCommandSetBuffer;
+          rebind29->buffer = c1->allocated_argbuf;
+          rebind29->offset = 0;
+          rebind29->index = 29;
+          auto *rebind30 = static_cast<wmtcmd_compute_setbuffer *>(allocate_cpu_heap(sizeof(wmtcmd_compute_setbuffer), 16));
+          rebind30->type = WMTComputeCommandSetBuffer;
+          rebind30->buffer = c1->allocated_argbuf;
+          rebind30->offset = 0;
+          rebind30->index = 30;
+          rebind29->next.set(rebind30);
+          rebind30->next.set(nullptr);
+          c0->cmd_tail->next.set(rebind29);
+          c0->cmd_tail = reinterpret_cast<wmtcmd_base *>(rebind30);
+        }
+        c0->cmd_tail->next.set(c1->cmd_head.next.get());
+        c1->cmd_head.next.set(c0->cmd_head.next.get());
+        if (c1_empty) {
+          c1->cmd_tail = c0->cmd_tail;
+          c1->tail_argbuf = c0->tail_argbuf;
+        }
+        c1->allocated_argbuf = c0->allocated_argbuf;
+        c0->cmd_head.next.set(nullptr);
+        c0->cmd_tail = (wmtcmd_base *)&c0->cmd_head;
+      }
+      c1->buf_read.merge(c0->buf_read);
+      c1->buf_write.merge(c0->buf_write);
+      c1->tex_read.merge(c0->tex_read);
+      c1->tex_write.merge(c0->tex_write);
+      c0->~ComputeEncoderData();
+      c0->next = nullptr;
+      c0->type = EncoderType::Null;
+      return DXMT_ENCODER_LIST_OP_SYNCHRONIZE;
+    }
+    return dep ? DXMT_ENCODER_LIST_OP_SYNCHRONIZE : DXMT_ENCODER_LIST_OP_SWAP;
+  }
+
+  if (former->type == EncoderType::Blit) {
+    auto b0 = reinterpret_cast<BlitEncoderData *>(former);
+    auto b1 = reinterpret_cast<BlitEncoderData *>(latter);
+    if (opt::CanMergeBlitEncoders(OptEncoderMergeEnabled())) {
+      if ((void *)b0->cmd_tail != &b0->cmd_head) {
+        const bool b1_empty = ((void *)b1->cmd_tail == &b1->cmd_head);
+        b0->cmd_tail->next.set(b1->cmd_head.next.get());
+        b1->cmd_head.next.set(b0->cmd_head.next.get());
+        if (b1_empty)
+          b1->cmd_tail = b0->cmd_tail;
+        b0->cmd_head.next.set(nullptr);
+        b0->cmd_tail = (wmtcmd_base *)&b0->cmd_head;
+      }
+      b1->buf_read.merge(b0->buf_read);
+      b1->buf_write.merge(b0->buf_write);
+      b1->tex_read.merge(b0->tex_read);
+      b1->tex_write.merge(b0->tex_write);
+      b0->~BlitEncoderData();
+      b0->next = nullptr;
+      b0->type = EncoderType::Null;
       return DXMT_ENCODER_LIST_OP_SYNCHRONIZE;
     }
   }
@@ -1772,30 +2479,92 @@ ArgumentEncodingContext::isClearStencilSignatureMatched(ClearEncoderData *clear,
 ArgumentEncodingContext::ResolveSignatureMatchResult
 ArgumentEncodingContext::isResolveSignatureMatched(RenderEncoderData *render, ResolveEncoderData *resolve) {
   ResolveSignatureMatchResult ret{};
+  if (!OptResolveFuseEnabled() || !render || !resolve)
+    return ret;
+  if (!resolve->src || !resolve->src->allocation || !resolve->dst || !resolve->dst->allocation)
+    return ret;
+  auto &descriptor_src = resolve->src->allocation->descriptor;
+  auto &descriptor_dst = resolve->dst->allocation->descriptor;
+  if (!descriptor_src || !descriptor_dst)
+    return ret;
+
+  const uint32_t src_w = descriptor_src->width(resolve->src->key);
+  const uint32_t src_h = descriptor_src->height(resolve->src->key);
+  const uint32_t dst_w = descriptor_dst->width(resolve->dst->key);
+  const uint32_t dst_h = descriptor_dst->height(resolve->dst->key);
+  const bool has_subrect = resolve->src_rect.has_value() &&
+      (resolve->src_rect->x != 0 || resolve->src_rect->y != 0 ||
+       resolve->src_rect->width != src_w || resolve->src_rect->height != src_h);
+  const bool has_dst_origin =
+      (resolve->dst_origin.x != 0 || resolve->dst_origin.y != 0 || resolve->dst_origin.z != 0);
+  const bool full_size_match =
+      src_w > 0 && src_h > 0 && src_w == dst_w && src_h == dst_h &&
+      src_w == render->render_target_width && src_h == render->render_target_height &&
+      resolve->resolve_size.depth <= 1 &&
+      ((resolve->resolve_size.width == 0 && resolve->resolve_size.height == 0) ||
+       (resolve->resolve_size.width == src_w && resolve->resolve_size.height == src_h));
+
+  if (render->render_target_array_length > 1)
+    return ret;
+
+  bool dst_aliases = false;
+  for (unsigned k = 0; k < render->render_target_count; k++) {
+    if (render->colors[k].attachment && render->colors[k].attachment->allocation == resolve->dst->allocation) {
+      dst_aliases = true;
+      break;
+    }
+  }
+  if (!dst_aliases &&
+      ((render->depth.attachment && render->depth.attachment->allocation == resolve->dst->allocation) ||
+       (render->stencil.attachment && render->stencil.attachment->allocation == resolve->dst->allocation))) {
+    dst_aliases = true;
+  }
+
   for (unsigned i = 0; i < render->render_target_count; i++) {
     auto &color = render->colors[i];
-    if (!color.attachment)
+    if (!color.attachment || !color.attachment->allocation)
       continue;
-    if (color.store_action != WMTStoreActionStore)
+    if (color.level || color.slice || color.depth_plane)
       continue;
-    if (color.resolve_attachment)
-      continue;
-    if (color.attachment->allocation != resolve->src->allocation)
-      continue;
-    if (color.attachment->key == resolve->src->key) {
-      ret.src = &color;
-      ret.dst = resolve->dst;
-      break;
-    };
-    auto &descriptor_src = resolve->src->allocation->descriptor;
-    auto &descriptor_dst = resolve->dst->allocation->descriptor;
-    auto color_format = descriptor_src->pixelFormat(color.attachment->key);
-    auto view_src_in_color_format = descriptor_src->checkViewUseFormat(resolve->src->key, color_format);
-    if (color.attachment->key == view_src_in_color_format) {
-      auto view_dst_in_color_format = descriptor_dst->checkViewUseFormat(resolve->dst->key, color_format);
-      ret.src = &color;
-      ret.dst = descriptor_dst->view(view_dst_in_color_format, resolve->dst->allocation);
-      break;
+    opt::ResolveFuseCandidate cand{};
+    cand.fuse_enabled = true;
+    cand.has_custom_pso = bool(resolve->pso);
+    cand.is_depth = resolve->is_depth;
+    cand.same_allocation = (color.attachment->allocation == resolve->src->allocation);
+    cand.color_has_resolve = bool(color.resolve_attachment);
+    cand.color_store_is_store = (color.store_action == WMTStoreActionStore);
+    cand.src_is_multisampled = (descriptor_src->sampleCount() > 1);
+    cand.dst_is_single_sample = (descriptor_dst->sampleCount() == 1);
+    cand.dst_aliases_render_attachment = dst_aliases;
+    cand.has_subrect = has_subrect;
+    cand.has_dst_origin = has_dst_origin;
+    cand.full_size_match = full_size_match;
+
+    if (cand.same_allocation) {
+      if (color.attachment->key == resolve->src->key) {
+        const auto src_fmt = descriptor_src->pixelFormat(color.attachment->key);
+        const auto dst_fmt = descriptor_dst->pixelFormat(resolve->dst->key);
+        if (src_fmt == dst_fmt) {
+          cand.view_matched = true;
+          if (opt::CanFuseRenderResolve(cand)) {
+            ret.src = &color;
+            ret.dst = resolve->dst;
+            break;
+          }
+        }
+      } else {
+        auto color_format = descriptor_src->pixelFormat(color.attachment->key);
+        auto view_src_in_color_format = descriptor_src->checkViewUseFormat(resolve->src->key, color_format);
+        if (color.attachment->key == view_src_in_color_format) {
+          auto view_dst_in_color_format = descriptor_dst->checkViewUseFormat(resolve->dst->key, color_format);
+          cand.view_matched = true;
+          if (opt::CanFuseRenderResolve(cand)) {
+            ret.src = &color;
+            ret.dst = descriptor_dst->view(view_dst_in_color_format, resolve->dst->allocation);
+            break;
+          }
+        }
+      }
     }
   }
   return ret;

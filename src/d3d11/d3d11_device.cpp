@@ -31,7 +31,74 @@
 #include "d3d11_4.h"
 #include "util_win32_compat.h"
 
+#include <atomic>   /* madeira-bcd: render target views on a buffer */
+#include <cstdio>
+#include "util_env.hpp"
+
 namespace dxmt {
+
+/* madeira-bcd: render target views on a buffer (round 620: Need for Speed: The Run, Frostbite 2; Discord 2026-10-28, FRGCNV).
+ * DXMT has no render target view on a buffer and answers E_INVALIDARG; the game then stops with its "DirectX error" box.
+ * DXVK answered S_OK and no view for a buffer from 2018 until 2026-08 (Battlefield 3 and 4). env.MADEIRA_BUFFER_RTV_EMPTY = 1
+ * (or d3d11.bufferRtvEmpty=1) does the same here; off by default. Every failed view is logged as [rtv-fail]. */
+namespace {
+
+bool MadeiraBufferRtvEmpty() {
+  static const bool on = [] {
+    const std::string env_v = env::getEnvVar("MADEIRA_BUFFER_RTV_EMPTY");
+    if (!env_v.empty())
+      return env_v != "0";
+    return Config::getInstance().getOption<int>("d3d11.bufferRtvEmpty", 0) > 0;
+  }();
+  return on;
+}
+
+void MadeiraLogRtvFailure(ID3D11Resource *pResource, const D3D11_RENDER_TARGET_VIEW_DESC1 *pDesc, HRESULT hr, bool empty) {
+  static std::atomic<unsigned> failures{0};
+  unsigned n = ++failures;
+  if (n > 8 && (n & (n - 1)))
+    return;
+  D3D11_RESOURCE_DIMENSION dim = D3D11_RESOURCE_DIMENSION_UNKNOWN;
+  char res[200] = "no resource";
+  if (pResource) {
+    pResource->GetType(&dim);
+    auto common = static_cast<D3D11ResourceCommon *>(pResource);
+    if (dim == D3D11_RESOURCE_DIMENSION_BUFFER) {
+      D3D11_BUFFER_DESC d = {};
+      common->GetDesc(&d);
+      snprintf(res, sizeof res, "resource=buffer bytes=%u usage=%u bind=0x%x misc=0x%x stride=%u", d.ByteWidth,
+               (unsigned)d.Usage, d.BindFlags, d.MiscFlags, d.StructureByteStride);
+    } else if (dim == D3D11_RESOURCE_DIMENSION_TEXTURE2D) {
+      D3D11_TEXTURE2D_DESC d = {};
+      common->GetDesc(&d);
+      snprintf(res, sizeof res, "resource=tex2d %ux%u format=%u mips=%u array=%u samples=%u usage=%u bind=0x%x misc=0x%x",
+               d.Width, d.Height, (unsigned)d.Format, d.MipLevels, d.ArraySize, d.SampleDesc.Count, (unsigned)d.Usage,
+               d.BindFlags, d.MiscFlags);
+    } else {
+      snprintf(res, sizeof res, "resource=dimension%u", (unsigned)dim);
+    }
+  }
+  char view[128] = "view=whole resource";
+  if (pDesc) {
+    if (pDesc->ViewDimension == D3D11_RTV_DIMENSION_BUFFER)
+      snprintf(view, sizeof view, "view format=%u dimension=buffer first=%u count=%u", (unsigned)pDesc->Format,
+               pDesc->Buffer.FirstElement, pDesc->Buffer.NumElements);
+    else
+      snprintf(view, sizeof view, "view format=%u dimension=%u", (unsigned)pDesc->Format, (unsigned)pDesc->ViewDimension);
+  }
+  char code[48];
+  if (hr == E_INVALIDARG)
+    snprintf(code, sizeof code, "E_INVALIDARG");
+  else
+    snprintf(code, sizeof code, "0x%08x", (unsigned)hr);
+  const char *what = empty ? " -> S_OK with no view (env.MADEIRA_BUFFER_RTV_EMPTY)"
+                     : dim == D3D11_RESOURCE_DIMENSION_BUFFER
+                         ? " (DXMT has no render target view on a buffer; env.MADEIRA_BUFFER_RTV_EMPTY = 1 answers S_OK and no view, as DXVK did)"
+                         : "";
+  ERR("[rtv-fail] #", n, " CreateRenderTargetView ", code, " ", res, " ", view, what);
+}
+
+} // namespace
 
 /* ============================ ml652 BC FORMAT CENSUS ============================
  * Read-only. Changes NO behaviour on any device — it exists to turn "implement
@@ -288,6 +355,17 @@ public:
     if (pDesc->MiscFlags & D3D11_RESOURCE_MISC_TILED)
       return E_INVALIDARG; // not supported yet
 
+    /* madeira-bcd: texture limit (night round 2026-11-11, G10 S9): Direct3D 11 refuses a 1D texture over 16384 texels or 2048 slices with E_INVALIDARG;
+     * Metal aborts the process on it. */
+    if (pDesc->Width > 16384u || pDesc->ArraySize > 2048u) {
+      static std::atomic<unsigned> refused{0};
+      unsigned n = ++refused;
+      if (n <= 8 || !(n & (n - 1)))
+        ERR("[dxmt-tex-limit] CreateTexture1D refused ", pDesc->Width, " array=", pDesc->ArraySize, " mips=", pDesc->MipLevels,
+            " format=", (unsigned)pDesc->Format, " bind=0x", str::format(std::hex, pDesc->BindFlags), " misc=0x", str::format(std::hex, pDesc->MiscFlags));
+      return E_INVALIDARG;
+    }
+
     try {
       switch (pDesc->Usage) {
       case D3D11_USAGE_DEFAULT:
@@ -528,7 +606,13 @@ public:
   HRESULT STDMETHODCALLTYPE
   CreateBlendState(const D3D11_BLEND_DESC *pBlendStateDesc,
                    ID3D11BlendState **ppBlendState) override {
-    ID3D11BlendState1 *pBlendState1;
+    InitReturnPtr(ppBlendState);
+    if (!pBlendStateDesc) {
+      static std::atomic_flag reported = ATOMIC_FLAG_INIT;
+      if (!reported.test_and_set(std::memory_order_relaxed))
+        ERR("[dxmt-blend-state] CreateBlendState rejected a null descriptor");
+      return E_INVALIDARG;
+    }
     D3D11_BLEND_DESC1 desc;
     desc.AlphaToCoverageEnable = pBlendStateDesc->AlphaToCoverageEnable;
     desc.IndependentBlendEnable = pBlendStateDesc->IndependentBlendEnable;
@@ -551,8 +635,13 @@ public:
       desc.RenderTarget[i].RenderTargetWriteMask =
           pBlendStateDesc->RenderTarget[i].RenderTargetWriteMask;
     }
-    auto hr = CreateBlendState1(&desc, &pBlendState1);
-    *ppBlendState = pBlendState1;
+    if (!ppBlendState)
+      return CreateBlendState1(&desc, nullptr);
+
+    ID3D11BlendState1 *blend = nullptr;
+    const auto hr = CreateBlendState1(&desc, &blend);
+    if (SUCCEEDED(hr))
+      *ppBlendState = blend;
     return hr;
   }
 
@@ -1035,6 +1124,27 @@ public:
     if ((pDesc->MiscFlags & D3D11_RESOURCE_MISC_TILED))
       return E_INVALIDARG; // not supported yet
 
+    /* madeira-bcd: texture limit (night round 2026-11-11, G10 S9: The Witness, Tomb Raider, Transformers, Danganronpa): Direct3D 11 refuses a 2D texture
+     * over 16384 texels in a dimension or 2048 slices with E_INVALIDARG; Metal aborts the process on it. prev= are the last three
+     * requests that passed (the origin of the garbage sizes is not known: 0x80000000 + n, a window left at CW_USEDEFAULT is the suspect). */
+    {
+      static std::atomic<uint64_t> prev_sizes[3];
+      static std::atomic<unsigned> prev_count{0};
+      if (pDesc->Width > 16384u || pDesc->Height > 16384u || pDesc->ArraySize > 2048u) {
+        static std::atomic<unsigned> refused{0};
+        unsigned n = ++refused;
+        if (n <= 8 || !(n & (n - 1))) {
+          unsigned p = prev_count.load();
+          uint64_t a = prev_sizes[(p + 0) % 3], b = prev_sizes[(p + 1) % 3], c = prev_sizes[(p + 2) % 3];
+          ERR("[dxmt-tex-limit] CreateTexture2D refused ", pDesc->Width, "x", pDesc->Height, " array=", pDesc->ArraySize, " mips=", pDesc->MipLevels,
+              " format=", (unsigned)pDesc->Format, " bind=0x", str::format(std::hex, pDesc->BindFlags), " misc=0x", str::format(std::hex, pDesc->MiscFlags),
+              " prev=", (uint32_t)(a >> 32), "x", (uint32_t)a, ",", (uint32_t)(b >> 32), "x", (uint32_t)b, ",", (uint32_t)(c >> 32), "x", (uint32_t)c);
+        }
+        return E_INVALIDARG;
+      }
+      prev_sizes[prev_count++ % 3] = ((uint64_t)pDesc->Width << 32) | pDesc->Height;
+    }
+
     BCCensusRecord(pDesc, pInitialData);   /* ml652: read-only, no behaviour change */
 
     try {
@@ -1072,6 +1182,17 @@ public:
 
     if ((pDesc->MiscFlags & D3D11_RESOURCE_MISC_TILED))
       return E_INVALIDARG; // not supported yet
+
+    /* madeira-bcd: texture limit (night round 2026-11-11, G10 S9): Direct3D 11 refuses a 3D texture over 2048 texels in a dimension with E_INVALIDARG;
+     * Metal aborts the process on it. */
+    if (pDesc->Width > 2048u || pDesc->Height > 2048u || pDesc->Depth > 2048u) {
+      static std::atomic<unsigned> refused{0};
+      unsigned n = ++refused;
+      if (n <= 8 || !(n & (n - 1)))
+        ERR("[dxmt-tex-limit] CreateTexture3D refused ", pDesc->Width, "x", pDesc->Height, "x", pDesc->Depth, " mips=", pDesc->MipLevels,
+            " format=", (unsigned)pDesc->Format, " bind=0x", str::format(std::hex, pDesc->BindFlags), " misc=0x", str::format(std::hex, pDesc->MiscFlags));
+      return E_INVALIDARG;
+    }
 
     try {
       switch (pDesc->Usage) {
@@ -1139,13 +1260,24 @@ public:
       ID3D11RenderTargetView1 **ppRTView) override {
     InitReturnPtr(ppRTView);
 
-    if (!pResource)
+    if (!pResource) {
+      MadeiraLogRtvFailure(nullptr, pDesc, E_INVALIDARG, false);   /* madeira-bcd: render target views on a buffer */
       return E_INVALIDARG;
+    }
 
     if (!ppRTView)
       return S_FALSE;
 
-    return static_cast<D3D11ResourceCommon *>(pResource)->CreateRenderTargetView(pDesc, ppRTView);
+    HRESULT hr = static_cast<D3D11ResourceCommon *>(pResource)->CreateRenderTargetView(pDesc, ppRTView);
+    if (FAILED(hr)) {
+      D3D11_RESOURCE_DIMENSION dim = D3D11_RESOURCE_DIMENSION_UNKNOWN;
+      pResource->GetType(&dim);
+      const bool empty = dim == D3D11_RESOURCE_DIMENSION_BUFFER && MadeiraBufferRtvEmpty();
+      MadeiraLogRtvFailure(pResource, pDesc, hr, empty);
+      if (empty)
+        return S_OK;   /* *ppRTView is still nullptr (InitReturnPtr) */
+    }
+    return hr;
   }
 
   HRESULT STDMETHODCALLTYPE CreateQuery1(const D3D11_QUERY_DESC1 *desc,

@@ -1,13 +1,47 @@
 
 #include <algorithm>
+#include <cstdlib>
 #include "Metal.hpp"
+#include "../../../iDeckMedia/DeckHDRBridge.h"
 #include "dxmt_format.hpp"
 #include "dxmt_presenter.hpp"
 #include "util_likely.hpp"
 #include "dxmt_mem_census.hpp"
+#include "log/log.hpp"   /* madeira-bcd: layer-safe format */
 
 
 namespace dxmt {
+
+namespace {
+bool
+OptEnvBoolTrue(const char *name) noexcept {
+  const char *v = std::getenv(name);
+  if (!v || !v[0])
+    return false;
+  if (v[0] == '1' && v[1] == '\0')
+    return true;
+  if ((v[0] == 't' || v[0] == 'T') && (v[1] == 'r' || v[1] == 'R') &&
+      (v[2] == 'u' || v[2] == 'U') && (v[3] == 'e' || v[3] == 'E') && v[4] == '\0')
+    return true;
+  if ((v[0] == 'o' || v[0] == 'O') && (v[1] == 'n' || v[1] == 'N') && v[2] == '\0')
+    return true;
+  return false;
+}
+
+// Conservative default 0 until verified A/B on A20 Pro hardware.
+bool
+OptPresentFbOnlyEnabled() noexcept {
+  static const bool enabled = OptEnvBoolTrue("DXMT_PRESENT_FB_ONLY");
+  return enabled;
+}
+
+// Conservative default 0 until verified A/B on A20 Pro hardware.
+bool
+OptPresentSrgbHwEnabled() noexcept {
+  static const bool enabled = OptEnvBoolTrue("DXMT_PRESENT_SRGB_HW");
+  return enabled;
+}
+} // namespace
 
 Presenter::Presenter(WMT::Device device, WMT::MetalLayer layer, InternalCommandLibrary &lib, float scale_factor, uint8_t sample_count) :
     device_(device),
@@ -18,7 +52,7 @@ Presenter::Presenter(WMT::Device device, WMT::MetalLayer layer, InternalCommandL
   layer_props_.device = device;
   layer_props_.opaque = true;
   layer_props_.display_sync_enabled = false;
-  layer_props_.framebuffer_only = false; // how strangely setting it true results in worse performance
+  layer_props_.framebuffer_only = OptPresentFbOnlyEnabled(); // gated off for FG/VT-Interp/PostFX in unix thunk
   layer_props_.contents_scale = layer_props_.contents_scale * scale_factor;
 
   WMTTextureInfo texture_info;
@@ -36,6 +70,33 @@ Presenter::Presenter(WMT::Device device, WMT::MetalLayer layer, InternalCommandL
   mem_census_add(MEMOWN_PRESENTER, mem_census_texture_bytes(texture_info));  /* ml677 */
 }
 
+/* madeira-bcd: layer-safe format (tools/patch-dxmt-layer-format.py). Any
+   other pixelFormat raises 'CAMetalLayerInvalid' and ends the app: a D3D9
+   R5G6B5 back buffer (Warcraft III) did. The present samples the back buffer,
+   so such a chain presents into a BGRA8Unorm layer. */
+static WMTPixelFormat
+madeira_layer_format(WMTPixelFormat format) {
+  switch ((uint32_t)ORIGINAL_FORMAT(format)) {
+  case WMTPixelFormatBGRA8Unorm:
+  case WMTPixelFormatBGRA8Unorm_sRGB:
+  case WMTPixelFormatRGBA16Float:
+  case WMTPixelFormatRGB10A2Unorm:
+  case WMTPixelFormatBGR10A2Unorm:
+  case WMTPixelFormatBGRA10_XR:
+  case WMTPixelFormatBGRA10_XR_sRGB:
+  case WMTPixelFormatBGR10_XR:
+  case WMTPixelFormatBGR10_XR_sRGB:
+    return format;
+  default:
+    break;
+  }
+  static std::atomic<uint32_t> logged{0};
+  if (logged.fetch_add(1, std::memory_order_relaxed) < 4)
+    WARN("[layer-format] madeira-bcd: back buffer format ", (uint32_t)format,
+         " is not a CAMetalLayer format; presenting into BGRA8Unorm");
+  return WMTPixelFormatBGRA8Unorm;
+}
+
 bool
 Presenter::changeLayerProperties(
     WMTPixelFormat format, WMTColorSpace colorspace, double width, double height, uint8_t sample_count
@@ -45,7 +106,10 @@ Presenter::changeLayerProperties(
   source_format_ = format;
   should_invalidated |= sample_count_ != sample_count;
   sample_count_ = sample_count;
-  layer_props_.pixel_format = Forget_sRGB(format);
+  const bool want_srgb_layer =
+      OptPresentSrgbHwEnabled() && !(WMT_COLORSPACE_IS_HDR(colorspace)) &&
+      gamma_version_ == 0 && Is_sRGBVariant(format);
+  layer_props_.pixel_format = madeira_layer_format(want_srgb_layer ? format : Forget_sRGB(format));
   layer_props_.drawable_height = height;
   layer_props_.drawable_width = width;
   colorspace_ = colorspace;
@@ -68,15 +132,15 @@ Presenter::changeLayerColorSpace(WMTColorSpace colorspace) {
 void
 Presenter::changeHDRMetadata(const WMTHDRMetadata *metadata) {
   if (metadata) {
+    if (has_hdr_metadata_ && !memcmp(&hdr_metadata_, metadata, sizeof(*metadata))) return;
     has_hdr_metadata_ = true;
     hdr_metadata_ = *metadata;
-    pso_valid.clear();
   } else {
-    if (has_hdr_metadata_) {
-      has_hdr_metadata_ = false;
-      pso_valid.clear();
-    }
+    if (!has_hdr_metadata_) return;
+    has_hdr_metadata_ = false;
   }
+  if (colorspace_ == WMTColorSpaceHDR_PQ) hdr_metadata_dirty_ = true;
+  else pso_valid.clear();
 }
 
 void
@@ -126,15 +190,28 @@ Presenter::synchronizeLayerProperties() {
   }
 
   auto final_colorspace = display_setting_version_ > 0 ? display_colorspace_ : colorspace_;
-  auto is_hdr = WMT_COLORSPACE_IS_HDR(final_colorspace);
+  // A 10-bit PQ drawable is already display-encoded. Core Animation owns
+  // the tone map. No SDR LUT, inverse PQ, headroom scaling or second EETF.
+  const bool native_pq = final_colorspace == WMTColorSpaceHDR_PQ;
+  auto is_hdr = WMT_COLORSPACE_IS_HDR(final_colorspace) && !native_pq;
   auto hdr_metadata = display_setting_version_ > 0 ? &display_hdr_metadata_
                       : has_hdr_metadata_          ? &hdr_metadata_
                                                    : nullptr;
-  if (unlikely(!pso_valid.test_and_set())) {
+  const bool rebuild = !pso_valid.test_and_set();
+  if (unlikely(rebuild || hdr_metadata_dirty_)) {
+    hdr_metadata_dirty_ = false;
     frame_presented_.wait(frame_requested_);
-    buildRenderPipelineState(final_colorspace == WMTColorSpaceHDR_PQ, is_hdr && hdr_metadata != nullptr, sample_count_ > 1, gamma_version_ != 0);
-    layer_.setProps(layer_props_);
-    layer_.setColorSpace(final_colorspace);
+    if (rebuild) {
+      buildRenderPipelineState(false, is_hdr && hdr_metadata != nullptr, sample_count_ > 1,
+                               !native_pq && gamma_version_ != 0);
+      layer_.setProps(layer_props_);
+    }
+    if (native_pq) {
+      if (!deck_hdr_control(layer_.handle, hdr_metadata ? DeckHDRPQWithMetadata : DeckHDRPQ, hdr_metadata))
+        layer_.setColorSpace(final_colorspace);
+    } else {
+      layer_.setColorSpace(final_colorspace);
+    }
   }
 
   DXMTPresentMetadata metadata;
@@ -211,6 +288,15 @@ void
 Presenter::buildRenderPipelineState(bool is_pq, bool with_hdr_metadata, bool is_ms, bool gamma_enable) {
   auto pool = WMT::MakeAutoreleasePool();
 
+  const auto effective_colorspace = display_setting_version_ > 0 ? display_colorspace_ : colorspace_;
+  const bool is_hdr = WMT_COLORSPACE_IS_HDR(effective_colorspace);
+  const bool allow_srgb_hw =
+      OptPresentSrgbHwEnabled() && !is_pq && !is_hdr && !with_hdr_metadata && !gamma_enable &&
+      Is_sRGBVariant(source_format_);
+  layer_props_.pixel_format = madeira_layer_format(allow_srgb_hw ? source_format_ : Forget_sRGB(source_format_));
+  const bool layer_is_srgb = Is_sRGBVariant(layer_props_.pixel_format);
+  const bool shader_needs_srgb = Is_sRGBVariant(source_format_) && !layer_is_srgb;
+
   auto library = lib_.getLibrary();
 
   uint32_t true_data = true, false_data = false;
@@ -224,7 +310,7 @@ Presenter::buildRenderPipelineState(bool is_pq, bool with_hdr_metadata, bool is_
   constants[2].data.set(with_hdr_metadata ? &true_data : &false_data);
   constants[2].type = WMTDataTypeBool;
   constants[2].index = kPresentFCIndex_WithHDRMetadata;
-  constants[3].data.set(Is_sRGBVariant(source_format_) ? &true_data : &false_data);
+  constants[3].data.set(shader_needs_srgb ? &true_data : &false_data);
   constants[3].type = WMTDataTypeBool;
   constants[3].index = kPresentFCIndex_BackbufferIsSRGB;
   constants[4].data.set(is_ms ? &true_data : &false_data);

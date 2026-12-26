@@ -2,9 +2,11 @@
 #include "Metal.hpp"
 #include "dxmt_context.hpp"
 #include "dxmt_format.hpp"
+#include "util_env.hpp"
 
 #include "dxmt_command.h"
 
+#include <atomic>
 #include <cfloat>
 #define CREATE_PIPELINE(name)                                                                                          \
   auto name##_function = library.newFunction(#name);           \
@@ -12,7 +14,34 @@
 
 namespace dxmt {
 
+namespace {
+std::atomic<bool> g_clear_tg_fallback_32{false};
+
+// winemetal.h does not expose per-PSO maxTotalThreadsPerThreadgroup; check
+// device family support (Apple4/Mac1/Common2 guarantee >= 1024) as a zero-ABI
+// safeguard against < 256 threadgroup limits.
+void
+CheckClearThreadgroupSupport(WMT::Device device) noexcept {
+  if (!device)
+    return;
+  if (!device.supportsFamily(WMTGPUFamilyApple4) && !device.supportsFamily(WMTGPUFamilyMac1) &&
+      !device.supportsFamily(WMTGPUFamilyCommon2)) {
+    g_clear_tg_fallback_32.store(true, std::memory_order_relaxed);
+  }
+}
+} // namespace
+
+bool
+UseLegacyClearThreadgroup32() noexcept {
+  static const bool legacy = [] {
+    const std::string v = env::getEnvVar("DXMT_OPT_CLEAR_TG");
+    return v == "32";
+  }();
+  return legacy || g_clear_tg_fallback_32.load(std::memory_order_relaxed);
+}
+
 InternalCommandLibrary::InternalCommandLibrary(WMT::Device device) {
+  CheckClearThreadgroupSupport(device);
   WMT::Reference<WMT::Error> error;
   library_ = device.newLibrary(dxmt_command, dxmt_command_len, error);
 
@@ -65,10 +94,7 @@ EmulatedCommandContext::EmulatedCommandContext(WMT::Device device, InternalComma
 
 void
 EmulatedCommandContext::setComputePipelineState(WMT::ComputePipelineState state, const WMTSize &threadgroup_size) {
-  auto &cmd = ctx.encodeComputeCommand<wmtcmd_compute_setpso>();
-  cmd.type = WMTComputeCommandSetPSO;
-  cmd.pso = state;
-  cmd.threadgroup_size = threadgroup_size;
+  ctx.setComputePipelineState(state, threadgroup_size);
 }
 
 void EmulatedCommandContext::dispatchThreads(const WMTSize &grid_size) {
@@ -441,7 +467,7 @@ DepthStencilBlitContext::copyFromTexture(
   auto &setpso = ctx_.encodeComputeCommand<wmtcmd_compute_setpso>();
   setpso.type = WMTComputeCommandSetPSO;
   setpso.pso = to_d24s8 ? pso_copy_to_buffer_d24s8_ : pso_copy_to_buffer_d32s8_;
-  setpso.threadgroup_size = {8, 4, 1};
+  setpso.threadgroup_size = ClearThreadgroup2DArray();
 
   auto &setdepth = ctx_.encodeComputeCommand<wmtcmd_compute_settexture>();
   setdepth.type = WMTComputeCommandSetTexture;
@@ -484,7 +510,9 @@ ClearResourceKernelContext::ClearResourceKernelContext(
     device_(device) {
   auto library = lib.getLibrary();
   cs_clear_buffer_uint_ = library.newFunction("cs_clear_buffer_uint");
+  cs_clear_buffer_uint_scalar_ = library.newFunction("cs_clear_buffer_uint_scalar");
   cs_clear_buffer_float_ = library.newFunction("cs_clear_buffer_float");
+  cs_clear_buffer_float_scalar_ = library.newFunction("cs_clear_buffer_float_scalar");
   cs_clear_tbuffer_uint_ = library.newFunction("cs_clear_tbuffer_uint");
   cs_clear_tbuffer_float_ = library.newFunction("cs_clear_tbuffer_float");
   cs_clear_texture2d_uint_ = library.newFunction("cs_clear_texture2d_uint");
@@ -513,6 +541,7 @@ ClearResourceKernelContext::begin(const std::array<float, 4> &color, Rc<Texture>
 
   clearing_texture_ = texture;
   clearing_view_ = 0;
+  clearing_raw_buffer_vec_ = false;
   ctx_.startComputePass(0);
 
   bool is_integer = IsIntegerFormat(texture->pixelFormat(view));
@@ -541,7 +570,7 @@ ClearResourceKernelContext::begin(const std::array<float, 4> &color, Rc<Texture>
   setpso.type = WMTComputeCommandSetPSO;
   setpso.pso = is_integer ? (is_array ? cs_clear_texture2d_array_uint_ : cs_clear_texture2d_uint_)
                           : (is_array ? cs_clear_texture2d_array_float_ : cs_clear_texture2d_float_);
-  setpso.threadgroup_size = {32, 1, 1};
+  setpso.threadgroup_size = is_array ? ClearThreadgroup2DArray() : ClearThreadgroup2D();
 }
 
 void
@@ -549,6 +578,7 @@ ClearResourceKernelContext::begin(const std::array<float, 4> &color, Rc<Buffer> 
 
   clearing_buffer_ = buffer;
   clearing_view_ = view;
+  clearing_raw_buffer_vec_ = false;
   ctx_.startComputePass(0);
 
   bool is_integer = IsIntegerFormat(buffer->pixelFormat(view));
@@ -558,7 +588,18 @@ ClearResourceKernelContext::begin(const std::array<float, 4> &color, Rc<Buffer> 
   auto &setpso = ctx_.encodeComputeCommand<wmtcmd_compute_setpso>();
   setpso.type = WMTComputeCommandSetPSO;
   setpso.pso = is_integer ? cs_clear_tbuffer_uint_ : cs_clear_tbuffer_float_;
-  setpso.threadgroup_size = {32, 1, 1};
+  setpso.threadgroup_size = {128, 1, 1};
+}
+
+static bool
+OptClearVecEnabled() noexcept {
+  static const bool enabled = [] {
+    const std::string v = env::getEnvVar("DXMT_OPT_CLEAR_VEC");
+    if (v == "0" || v == "false" || v == "off")
+      return false;
+    return true;
+  }();
+  return enabled;
 }
 
 void
@@ -566,18 +607,24 @@ ClearResourceKernelContext::begin(const std::array<float, 4> &color, Rc<Buffer> 
 
   clearing_buffer_ = buffer;
   clearing_view_ = 0;
+  const bool use_vec = OptClearVecEnabled();
+  clearing_raw_buffer_vec_ = use_vec;
   ctx_.startComputePass(0);
 
   setClearColor(color, raw_buffer_is_integer);
 
   auto &setpso = ctx_.encodeComputeCommand<wmtcmd_compute_setpso>();
   setpso.type = WMTComputeCommandSetPSO;
-  setpso.pso = raw_buffer_is_integer ? cs_clear_buffer_uint_ : cs_clear_buffer_float_;
-  setpso.threadgroup_size = {32, 1, 1};
+  setpso.pso = raw_buffer_is_integer
+                   ? (use_vec ? cs_clear_buffer_uint_ : cs_clear_buffer_uint_scalar_)
+                   : (use_vec ? cs_clear_buffer_float_ : cs_clear_buffer_float_scalar_);
+  setpso.threadgroup_size = {128, 1, 1};
 }
 
 void
 ClearResourceKernelContext::clear(uint32_t offset_x, uint32_t offset_y, uint32_t width, uint32_t height) {
+  if (clearing_buffer_ && !clearing_view_ && (width == 0u || height == 0u))
+    return;
   meta_temp_.offset[0] = offset_x;
   meta_temp_.offset[1] = offset_y;
   meta_temp_.size[0] = width;
@@ -604,7 +651,7 @@ ClearResourceKernelContext::clear(uint32_t offset_x, uint32_t offset_y, uint32_t
       setbuf.buffer = dst_->buffer();
       setbuf.index = 0;
       setbuf.offset = 0;
-      meta_temp_.offset[0] += dst_sub_offset;
+      meta_temp_.offset[0] += static_cast<uint32_t>(dst_sub_offset >> 2);
     }
   } else {
     return;
@@ -620,7 +667,9 @@ ClearResourceKernelContext::clear(uint32_t offset_x, uint32_t offset_y, uint32_t
 
   auto &dispatch = ctx_.encodeComputeCommand<wmtcmd_compute_dispatch>();
   dispatch.type = WMTComputeCommandDispatchThreads;
-  dispatch.size = {width, height, dispatch_depth_};
+  const uint32_t dispatch_w =
+      clearing_raw_buffer_vec_ ? static_cast<uint32_t>(opt::ClearBufferVectorDispatchCount(width)) : width;
+  dispatch.size = {dispatch_w, height, dispatch_depth_};
 }
 
 void
@@ -632,6 +681,7 @@ ClearResourceKernelContext::end() {
   clearing_buffer_ = nullptr;
   clearing_view_ = 0;
   dispatch_depth_ = 1;
+  clearing_raw_buffer_vec_ = false;
 };
 
 MTLFXMVScaleContext::MTLFXMVScaleContext(
@@ -665,7 +715,7 @@ MTLFXMVScaleContext::dispatch(
   auto &setpso = ctx_.encodeComputeCommand<wmtcmd_compute_setpso>();
   setpso.type = WMTComputeCommandSetPSO;
   setpso.pso = pso_downscale_dilated_mv_;
-  setpso.threadgroup_size = {8, 4, 1};
+  setpso.threadgroup_size = ClearThreadgroup2DArray();
 
   auto &setdepth = ctx_.encodeComputeCommand<wmtcmd_compute_settexture>();
   setdepth.type = WMTComputeCommandSetTexture;

@@ -1,10 +1,12 @@
 #pragma once
 #include "Metal.hpp"
 #include "dxmt_buffer.hpp"
+#include "dxmt_opt_policy.hpp"
 #include "thread.hpp"
 #include <cstdint>
 #include <atomic>
 #include <queue>
+#include <vector>
 
 namespace dxmt {
 
@@ -46,6 +48,7 @@ public:
   uint64_t readableAfterSeq() const { return cpu_coherent_after_finished_seq_id; }
   /* bytes held by buffers beyond each live resource's first one */
   static std::atomic<uint64_t> spare_bytes;
+  static uint64_t trimAllIdle(uint64_t coherent_seq_id, uint64_t budget_bytes, opt::MemoryPressureTier pressure);
 
   ~StagingResource();
 
@@ -102,6 +105,10 @@ private:
   // prevent write to staging before
   uint64_t gpu_occupied_until_finished_seq_id = 0;
   WMT::Device device_;
+  uint64_t trimLocked(
+      uint64_t coherent_seq_id, uint64_t budget_bytes, opt::MemoryPressureTier pressure,
+      std::vector<Rc<BufferAllocation>> &out
+  );
 };
 
 } // namespace dxmt

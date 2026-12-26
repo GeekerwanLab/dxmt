@@ -4,6 +4,7 @@
 #include "dxmt_deptrack.hpp"
 #include "dxmt_residency.hpp"
 #include "dxmt_allocation.hpp"
+#include "dxmt_opt_policy.hpp"
 #include "rc/util_rc_ptr.hpp"
 #include "thread.hpp"
 #include "util_flags.hpp"
@@ -105,12 +106,24 @@ public:
 
   void
   updateContents(uint64_t offset, const void *data, uint64_t length, uint32_t suballocation = 0) noexcept {
-    if (likely(mappedMemory_ != nullptr && !flags_.test(BufferAllocationFlag::GpuManaged))) {
+    constexpr bool is_ios =
+#ifdef DXMT_IOS
+        true;
+#else
+        false;
+#endif
+    if (likely(opt::CanDirectSharedBufferUpdate(
+            is_ios, IsRemoteMetalActive(), DirectSharedBufferUpdateEnabled(), mappedMemory_ != nullptr,
+            flags_.test(BufferAllocationFlag::GpuManaged)
+        ))) {
       memcpy(reinterpret_cast<char *>(mappedMemory_) + suballocation * suballocation_size_ + offset, data, length);
       return;
     }
     obj_.updateContents(suballocation * suballocation_size_ + offset, data, length);
   }
+
+  static bool IsRemoteMetalActive() noexcept;
+  static bool DirectSharedBufferUpdateEnabled() noexcept;
 
   DXMT_RESOURCE_RESIDENCY_STATE residencyState;
   EncoderDepKey depkey;

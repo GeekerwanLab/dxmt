@@ -2,6 +2,7 @@
 
 #include "Metal.hpp"
 #include "dxmt_buffer.hpp"
+#include "dxmt_opt_policy.hpp"
 #include "dxmt_texture.hpp"
 #include "rc/util_rc_ptr.hpp"
 #include <array>
@@ -11,6 +12,23 @@
 namespace dxmt {
 
 class ArgumentEncodingContext;
+
+bool UseLegacyClearThreadgroup32() noexcept;
+
+inline WMTSize
+ClearThreadgroup2D() noexcept {
+  return UseLegacyClearThreadgroup32() ? WMTSize{8, 4, 1} : WMTSize{16, 16, 1};
+}
+
+inline WMTSize
+ClearThreadgroup2DArray() noexcept {
+  return UseLegacyClearThreadgroup32() ? WMTSize{8, 4, 1} : WMTSize{16, 8, 1};
+}
+
+inline WMTSize
+ClearThreadgroup3D() noexcept {
+  return UseLegacyClearThreadgroup32() ? WMTSize{8, 4, 1} : WMTSize{8, 4, 4};
+}
 
 class InternalCommandLibrary {
 public:
@@ -33,16 +51,18 @@ public:
   ClearBufferUint(
       WMT::Buffer buffer, uint64_t byte_offset, uint64_t elements_uint, const std::array<uint32_t, 4> &value
   ) {
-    setComputePipelineState(clear_buffer_uint_pipeline, {32, 1, 1});
+    if (!elements_uint)
+      return;
+    setComputePipelineState(clear_buffer_uint_pipeline, {128, 1, 1});
     setComputeBuffer(buffer, byte_offset, 0);
     setComputeBytes(value.data(), 16, 1);
     setComputeBytes(&elements_uint, 4, 2);
-    dispatchThreads({elements_uint, 1, 1});
+    dispatchThreads({opt::ClearBufferVectorDispatchCount(elements_uint), 1, 1});
   }
 
   void
   ClearTextureBufferUint(WMT::Texture texture, uint32_t offset, uint32_t size, const std::array<uint32_t, 4> &value) {
-    setComputePipelineState(clear_texture_buffer_uint_pipeline, {32, 1, 1});
+    setComputePipelineState(clear_texture_buffer_uint_pipeline, {128, 1, 1});
     setComputeTexture(texture, 0);
     struct CLEAR_UINT_DATA {
       const std::array<uint32_t, 4> value;
@@ -58,17 +78,19 @@ public:
   ClearBufferFloat(
       WMT::Buffer buffer, uint64_t byte_offset, uint64_t elements_uint, const std::array<float, 4> &value
   ) {
+    if (!elements_uint)
+      return;
     // just reinterpret float as uint
-    setComputePipelineState(clear_buffer_uint_pipeline, {32, 1, 1});
+    setComputePipelineState(clear_buffer_uint_pipeline, {128, 1, 1});
     setComputeBuffer(buffer, byte_offset, 0);
     setComputeBytes(value.data(), 16, 1);
     setComputeBytes(&elements_uint, 4, 2);
-    dispatchThreads({elements_uint, 1, 1});
+    dispatchThreads({opt::ClearBufferVectorDispatchCount(elements_uint), 1, 1});
   }
 
   void
   ClearTextureBufferFloat(WMT::Texture texture, uint32_t offset, uint32_t size, const std::array<float, 4> &value) {
-    setComputePipelineState(clear_texture_buffer_float_pipeline, {32, 1, 1});
+    setComputePipelineState(clear_texture_buffer_float_pipeline, {128, 1, 1});
     struct CLEAR_FLOAT_DATA {
       const std::array<float, 4> value;
       uint32_t offset;
@@ -82,7 +104,7 @@ public:
 
   void
   ClearTexture2DUint(WMT::Texture texture, const std::array<uint32_t, 4> &value) {
-    setComputePipelineState(clear_texture_2d_uint_pipeline, {8, 4, 1});
+    setComputePipelineState(clear_texture_2d_uint_pipeline, ClearThreadgroup2D());
     setComputeTexture(texture, 0);
     setComputeBytes(value.data(), 16, 1);
     dispatchThreads({texture.width(), texture.height(), 1});
@@ -90,7 +112,7 @@ public:
 
   void
   ClearTexture2DFloat(WMT::Texture texture, const std::array<float, 4> &value) {
-    setComputePipelineState(clear_texture_2d_float_pipeline, {8, 4, 1});
+    setComputePipelineState(clear_texture_2d_float_pipeline, ClearThreadgroup2D());
     setComputeTexture(texture, 0);
     setComputeBytes(value.data(), 16, 1);
     dispatchThreads({texture.width(), texture.height(), 1});
@@ -98,7 +120,7 @@ public:
 
   void
   ClearTexture2DArrayUint(WMT::Texture texture, const std::array<uint32_t, 4> &value) {
-    setComputePipelineState(clear_texture_2d_array_uint_pipeline, {8, 4, 1});
+    setComputePipelineState(clear_texture_2d_array_uint_pipeline, ClearThreadgroup2DArray());
     setComputeTexture(texture, 0);
     setComputeBytes(value.data(), 16, 1);
     dispatchThreads({texture.width(), texture.height(), texture.arrayLength()});
@@ -106,7 +128,7 @@ public:
 
   void
   ClearTexture2DArrayFloat(WMT::Texture texture, const std::array<float, 4> &value) {
-    setComputePipelineState(clear_texture_2d_array_float_pipeline, {8, 4, 1});
+    setComputePipelineState(clear_texture_2d_array_float_pipeline, ClearThreadgroup2DArray());
     setComputeTexture(texture, 0);
     setComputeBytes(value.data(), 16, 1);
     dispatchThreads({texture.width(), texture.height(), texture.arrayLength()});
@@ -114,7 +136,7 @@ public:
 
   void
   ClearTexture3DFloat(WMT::Texture texture, const std::array<float, 4> &value) {
-    setComputePipelineState(clear_texture_3d_float_pipeline, {8, 4, 1});
+    setComputePipelineState(clear_texture_3d_float_pipeline, ClearThreadgroup3D());
     setComputeTexture(texture, 0);
     setComputeBytes(value.data(), 16, 1);
     dispatchThreads({texture.width(), texture.height(), texture.depth()});
@@ -122,7 +144,7 @@ public:
 
   void
   ClearTexture3DUint(WMT::Texture texture, const std::array<uint32_t, 4> &value) {
-    setComputePipelineState(clear_texture_3d_uint_pipeline, {8, 4, 1});
+    setComputePipelineState(clear_texture_3d_uint_pipeline, ClearThreadgroup3D());
     setComputeTexture(texture, 0);
     setComputeBytes(value.data(), 16, 1);
     dispatchThreads({texture.width(), texture.height(), texture.depth()});
@@ -244,7 +266,9 @@ private:
   ArgumentEncodingContext &ctx_;
   WMT::Device device_;
   WMT::Reference<WMT::Function> cs_clear_buffer_uint_;
+  WMT::Reference<WMT::Function> cs_clear_buffer_uint_scalar_;
   WMT::Reference<WMT::Function> cs_clear_buffer_float_;
+  WMT::Reference<WMT::Function> cs_clear_buffer_float_scalar_;
   WMT::Reference<WMT::Function> cs_clear_tbuffer_uint_;
   WMT::Reference<WMT::Function> cs_clear_tbuffer_float_;
   WMT::Reference<WMT::Function> cs_clear_texture2d_uint_;
@@ -255,6 +279,7 @@ private:
   Rc<Buffer> clearing_buffer_;
   TextureViewKey clearing_view_ = 0; // type compatible with BufferViewKey
   uint32_t dispatch_depth_ = 1;
+  bool clearing_raw_buffer_vec_ = false;
 
   struct DXMTClearMetadata {
     union {

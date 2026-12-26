@@ -56,6 +56,64 @@ DeferredContextBase::AllocateStagingBuffer(size_t size, size_t alignment) {
 }
 
 template <>
+std::tuple<WMT::Buffer, uint64_t, void *>
+DeferredContextBase::AllocateStagingBufferMapped(size_t size, size_t alignment) {
+  return ctx_state.current_cmdlist->AllocateStagingBufferMapped(size, alignment);
+}
+
+template <>
+bool
+DeferredContextBase::UpdateDynamicBufferFast(
+    Rc<DynamicBuffer> &dynamic, UINT bind_flag, uint32_t copy_offset, const void *pSrcData, uint32_t copy_len,
+    bool discard
+) {
+  if (discard) {
+    MarkDynamicBufferDirty(dynamic->buffer, bind_flag);
+    auto ret = ctx_state.current_dynamic_buffer_allocations.find(dynamic.ptr());
+    if (ret != ctx_state.current_dynamic_buffer_allocations.end()) {
+      auto &allocation_state = ret->second;
+      auto allocation = allocation_state.allocation;
+      auto allocation_id = allocation_state.allocation_id;
+      auto &suballocation = allocation_state.suballocation;
+      if (allocation->hasSuballocatoin(suballocation + 1)) {
+        suballocation += 1;
+        ctx_state.current_cmdlist->used_dynamic_buffers[allocation_id].suballocation = suballocation;
+        EmitST([allocation, sub = suballocation](ArgumentEncodingContext &enc) mutable {
+          allocation->useSuballocation(sub);
+        });
+        allocation->updateContents(copy_offset, pSrcData, copy_len, suballocation);
+        return true;
+      }
+    }
+    Rc<BufferAllocation> new_allocation = dynamic->allocate(ctx_state.cmd_queue.CoherentSeqId());
+    uint32_t id = ctx_state.current_cmdlist->used_dynamic_buffers.size();
+    if (ret == ctx_state.current_dynamic_buffer_allocations.end()) {
+      ctx_state.current_dynamic_buffer_allocations.insert(ret, {dynamic.ptr(), {new_allocation.ptr(), id, 0}});
+    } else {
+      auto previous_allocation_id = ret->second.allocation_id;
+      ctx_state.current_cmdlist->used_dynamic_buffers[previous_allocation_id].latest = false;
+      ret->second = {new_allocation.ptr(), id, 0};
+    }
+    ctx_state.current_cmdlist->used_dynamic_buffers.push_back(
+        used_dynamic_buffer{dynamic.ptr(), new_allocation, 0, true}
+    );
+    EmitST([allocation = new_allocation, buffer = Rc(dynamic->buffer)](ArgumentEncodingContext &enc) mutable {
+      allocation->useSuballocation(0);
+      auto _ = buffer->rename(forward_rc(allocation));
+    });
+    new_allocation->updateContents(copy_offset, pSrcData, copy_len, 0);
+    return true;
+  }
+  auto ret = ctx_state.current_dynamic_buffer_allocations.find(dynamic.ptr());
+  if (ret == ctx_state.current_dynamic_buffer_allocations.end()) {
+    ERR("DeferredContext: Invalid NO_OVERWRITE update on deferred context without prior DISCARD.");
+    return false;
+  }
+  ret->second.allocation->updateContents(copy_offset, pSrcData, copy_len, ret->second.suballocation);
+  return true;
+}
+
+template <>
 void DeferredContextBase::UseCopyDestination(Rc<StagingResource> &staging) {
   ctx_state.current_cmdlist->written_staging_resources.push_back(staging);
 }
@@ -158,19 +216,7 @@ public:
       case D3D11_MAP_READ_WRITE:
         return E_INVALIDARG;
       case D3D11_MAP_WRITE_DISCARD: {
-        if (bind_flag & D3D11_BIND_VERTEX_BUFFER) {
-          state_.InputAssembler.VertexBuffers.set_dirty();
-        }
-        if (bind_flag & D3D11_BIND_CONSTANT_BUFFER) {
-          for (auto &stage : state_.ShaderStages) {
-            stage.ConstantBuffers.set_dirty();
-          }
-        }
-        if (bind_flag & D3D11_BIND_SHADER_RESOURCE) {
-          for (auto &stage : state_.ShaderStages) {
-            stage.SRVs.set_dirty();
-          }
-        }
+        MarkDynamicBufferDirty(dynamic->buffer, bind_flag);
 
         pMappedResource->pData = MapDynamicBuffer(dynamic);
         pMappedResource->RowPitch = buffer_length;
@@ -201,9 +247,7 @@ public:
       case D3D11_MAP_READ_WRITE:
         return E_INVALIDARG;
       case D3D11_MAP_WRITE_DISCARD: {
-        for (auto &stage : state_.ShaderStages) {
-            stage.SRVs.set_dirty();
-        }
+        MarkDynamicTextureDirty(dynamic->texture);
         Rc<TextureAllocation> new_allocation = dynamic->allocate(ctx_state.cmd_queue.CoherentSeqId());
         uint32_t id = ctx_state.current_cmdlist->used_dynamic_lineartextures.size();
         // track the current allocation in case of a following NO_OVERWRITE map
@@ -251,9 +295,8 @@ public:
       case D3D11_MAP_WRITE_NO_OVERWRITE:
         return E_INVALIDARG;
       case D3D11_MAP_WRITE_DISCARD: {
-        for (auto &stage : state_.ShaderStages) {
-            stage.SRVs.set_dirty();
-        }
+        auto tex = GetTexture(pResource);
+        MarkDynamicTextureDirty(tex.ptr());
         pMappedResource->pData = MapDynamicBuffer(dynamic);
         pMappedResource->RowPitch = row_pitch;
         pMappedResource->DepthPitch = depth_pitch;
@@ -383,8 +426,17 @@ public:
     ctx_state.current_cmdlist->promote_flush = promote_flush;
     promote_flush = false;
 
-    for (const auto &[_, building_query] : ctx_state.building_visibility_queries) {
-      End(building_query.first.ptr());
+    while (!ctx_state.building_visibility_queries.empty()) {
+      auto it = ctx_state.building_visibility_queries.begin();
+      void *key = it->first;
+      auto query = it->second.first;
+      const size_t prev_size = ctx_state.building_visibility_queries.size();
+      if (query.ptr()) {
+        End(query.ptr());
+      }
+      if (ctx_state.building_visibility_queries.size() >= prev_size) {
+        ctx_state.building_visibility_queries.erase(key);
+      }
     }
     ctx_state.building_visibility_queries.clear();
     D3D11_ASSERT(

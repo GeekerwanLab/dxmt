@@ -43,6 +43,7 @@ public:
    * 0 may be returned, meaning no work to wait
    */
   uint64_t flushToWait();
+  void trimMemory(opt::MemoryPressureTier pressure);
 
   void
   wait(uint64_t seq_id, uint64_t timeout = -1) {
@@ -117,6 +118,7 @@ private:
   }
 
   WMT::Buffer allocateGpuHeap(size_t size, size_t &offset);
+  WMT::Buffer allocateGpuHeapMapped(size_t size, size_t &offset, void *&cpu_mapping);
 
   WMT::Buffer allocateZeroBuffer(size_t size);
 
@@ -169,5 +171,8 @@ void bc_decode_image(const uint8_t *src, size_t src_pitch, uint8_t *dst, uint32_
  * unsigned (a+b+c+d+2)/4, signed kinds (14/15) truncated toward zero. */
 void bc_decode_image_half(const uint8_t *src, size_t src_pitch, uint8_t *dst, uint32_t width,
                           uint32_t height, int kind);
+bool bc_decode_image_to_buffer(const uint8_t *src, size_t src_pitch, uint32_t width,
+                               uint32_t height, int kind, WMT::Buffer dst_buffer,
+                               uint64_t dst_offset, void *dst_cpu_base);
 
 } // namespace dxmt

@@ -1,4 +1,5 @@
 #include "dxbc_converter.hpp"
+#include <cstdio> /* madeira-bcd: [gs-siv] */
 #include <format>
 
 using namespace microsoft;
@@ -1039,6 +1040,7 @@ handle_signature_gs(
     auto sgv = Inst.m_InputDeclSGV.Name;
     switch (sgv) {
     default:
+      fprintf(stderr, "[gs-siv] madeira-bcd: geometry shader input generated value %u is not handled\n", (unsigned)sgv);
       assert(0 && "Unexpected/unhandled geometry shader sgv");
       break;
     }
@@ -1050,7 +1052,17 @@ handle_signature_gs(
     switch (siv) {
     case D3D10_SB_NAME_POSITION:
       break;
+    /* madeira-bcd: geometry shader input system values -- the GS copies the
+     * vertex stage's whole output register file (load_vertex), and the vertex
+     * stage counts these registers in max_output_register, so they read like
+     * SV_Position: plain input registers. GTA V Legacy aborted here. */
+    case D3D10_SB_NAME_CLIP_DISTANCE:
+    case D3D10_SB_NAME_CULL_DISTANCE:
+    case D3D10_SB_NAME_RENDER_TARGET_ARRAY_INDEX:
+    case D3D10_SB_NAME_VIEWPORT_ARRAY_INDEX:
+      break;
     default:
+      fprintf(stderr, "[gs-siv] madeira-bcd: geometry shader input system value %u is not handled\n", (unsigned)siv);
       assert(0 && "Unexpected/unhandled geometry shader siv");
       break;
     }
@@ -1066,7 +1078,14 @@ handle_signature_gs(
     }
     case microsoft::D3D10_SB_OPERAND_TYPE_INPUT_PRIMITIVEID:
       break;
+    /* madeira-bcd: geometry shader instance id -- dcl_input vGSInstanceID of a [instance(N)] geometry shader. The converter
+     * already reads it (InputAttribute::GSInstanceId <- resource_map.gs_instance_id, the threadgroup position's second
+     * component) and sizes the mesh grid by dcl_gsinstances; like the hull shader's fork/join instance ids, the
+     * declaration needs nothing else. ROBOBEAT aborted here. */
+    case microsoft::D3D11_SB_OPERAND_TYPE_INPUT_GS_INSTANCE_ID:
+      break;
     default:
+      fprintf(stderr, "[gs-input] madeira-bcd: geometry shader input register type %u is not handled\n", (unsigned)RegType);
       assert(0 && "unhandled geometry shader input");
       break;
     }

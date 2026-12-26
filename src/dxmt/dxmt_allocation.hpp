@@ -15,15 +15,20 @@ public:
   bool
   checkRetained(uint64_t seq_id) {
     // FIXME: is a compare-and-swap necessary?
-    if (seq_id == last_retained_seq_id)
+    if (seq_id == last_retained_seq_id.load(std::memory_order_relaxed))
       return true;
-    last_retained_seq_id = seq_id;
+    last_retained_seq_id.store(seq_id, std::memory_order_relaxed);
     return false;
+  }
+
+  uint64_t
+  lastRetainedSeqId() const noexcept {
+    return last_retained_seq_id.load(std::memory_order_relaxed);
   }
 
 private:
   std::atomic<uint32_t> refcount_ = {0u};
-  uint64_t last_retained_seq_id = 0;
+  std::atomic<uint64_t> last_retained_seq_id = {0u};
 };
 
 class AllocationRefTracking {

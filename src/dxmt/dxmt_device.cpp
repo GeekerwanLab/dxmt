@@ -2,6 +2,8 @@
 #include "config/config.hpp"
 #include "dxmt_command_queue.hpp"
 #include "Metal.hpp"
+#include "util_env.hpp"
+#include <atomic>
 
 namespace dxmt {
 
@@ -24,7 +26,25 @@ public:
     return max_object_threadgroups_;
   };
 
-  DeviceImpl(const DEVICE_DESC &desc) : device_(desc.device), cmd_queue_(device_) {
+  static bool
+  initPersistentPipelineArchive() {
+    if (env::getEnvVar("MADEIRA_DXMT_PSO_ARCHIVE") == "0")
+      return false;
+    struct madeira_ctl_args a = {};
+    a.op = 42;
+    MadeiraCtl(&a);
+    if (a.ret) {
+      static std::atomic<bool> logged{false};
+      if (!logged.exchange(true, std::memory_order_relaxed))
+        Logger::info("[dxmt-archive] persistent pipeline archive active via MadeiraCtl op 42");
+    }
+    return a.ret != 0;
+  }
+
+  DeviceImpl(const DEVICE_DESC &desc) :
+      device_(desc.device),
+      archive_active_(initPersistentPipelineArchive()),
+      cmd_queue_(device_) {
     uint64_t macos_major_version = 0, macos_minor_version = 0;
     int version_conf = Config::getInstance().getOption<int>("dxmt.shaderMetalVersion", 0);
     switch (version_conf) {
@@ -55,8 +75,17 @@ public:
     }
   }
 
+  ~DeviceImpl() override {
+    if (archive_active_) {
+      struct madeira_ctl_args a = {};
+      a.op = 41;
+      MadeiraCtl(&a);
+    }
+  }
+
 private:
   WMT::Reference<WMT::Device> device_;
+  bool archive_active_ = false;
   CommandQueue cmd_queue_;
   WMTMetalVersion metal_version_;
   uint64_t max_object_threadgroups_;

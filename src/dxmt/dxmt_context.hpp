@@ -9,6 +9,7 @@
 #include "dxmt_command.hpp"
 #include "dxmt_deptrack.hpp"
 #include "dxmt_occlusion_query.hpp"
+#include "dxmt_opt_policy.hpp"
 #include "dxmt_presenter.hpp"
 #include "dxmt_residency.hpp"
 #include "dxmt_sampler.hpp"
@@ -98,6 +99,7 @@ enum class EncoderType {
   SignalEvent,
   TemporalUpscale,
   WaitForEvent,
+  Discard,
 };
 
 struct EncoderData {
@@ -193,11 +195,13 @@ struct ComputeEncoderData : EncoderData {
   wmtcmd_compute_nop cmd_head;
   wmtcmd_base *cmd_tail;
   WMT::Buffer allocated_argbuf;
+  WMT::Buffer tail_argbuf;
   uint64_t allocated_argbuf_offset;
   void *allocated_argbuf_mapping;
 #if defined(__i386__)  /* madeira-bcd: 32-bit (i386) builds only, as the fork shipped it */
   uint64_t allocated_argbuf_gpu_address;
 #endif
+  bool concurrent = false;
 };
 
 struct BlitEncoderData : EncoderData {
@@ -219,6 +223,15 @@ struct ClearEncoderData : EncoderData {
   ClearEncoderData() {}
 };
 
+struct DiscardEncoderData : EncoderData {
+  TextureViewRef attachment;
+  uint8_t discard_dsv = 0;
+  bool whole_resource = false;
+  uint32_t array_length = 0;
+  uint32_t width = 0;
+  uint32_t height = 0;
+};
+
 struct ResolveEncoderData : EncoderData {
   TextureViewRef src;
   TextureViewRef dst;
@@ -232,6 +245,8 @@ struct ResolveEncoderData : EncoderData {
   WMTOrigin dst_origin{};
   WMTSize resolve_size{};
   bool is_depth = false;
+  bool discard_src = false;
+  bool src_read_after = false;
 };
 
 // MADEIRA (WOW64_DESIGN.md section 7.11): Direct3D 9 StretchRect scale.
@@ -253,6 +268,7 @@ struct PresentData : EncoderData {
   Rc<Presenter> presenter;
   double after;
   DXMTPresentMetadata metadata;
+  bool madeira_made = false;   /* madeira-bcd frames made (tools/patch-dxmt-frames-made.py): a frame frame generation made, not the game's */
 };
 
 struct SpatialUpscaleData : EncoderData {
@@ -392,7 +408,7 @@ public:
   template<bool PreRasterStage = false>
   WMT::Texture
   access(Rc<Texture> const &texture, unsigned level, unsigned slice, DXMT_ENCODER_RESOURCE_ACESS flags) {
-    auto allocation = texture->current();
+    auto allocation = ensureNonRenderTextureBacking(texture->current());
     trackTexture<PreRasterStage>(allocation, flags);
     return allocation->texture();
   }
@@ -400,7 +416,7 @@ public:
   template<bool PreRasterStage = false>
   TextureView &
   access(Rc<Texture> const &texture, unsigned viewId, DXMT_ENCODER_RESOURCE_ACESS flags) {
-    auto allocation = texture->current();
+    auto allocation = ensureNonRenderTextureBacking(texture->current());
     trackTexture<PreRasterStage>(allocation, flags);
     return texture->view(viewId, allocation);
   }
@@ -566,7 +582,7 @@ public:
     auto allocation = buffer->current();
     uint64_t encoder_id = currentEncoder()->id;
     DXMT_RESOURCE_RESIDENCY requested = GetResidencyMask<kind>(stage, read, write);
-    if (CheckResourceResidency(allocation->residencyState, encoder_id, requested)) {
+    if (CheckResourceResidency(allocation->residencyState, encoder_id, requested, stage == PipelineStage::Compute)) {
       makeResident<stage, kind>(allocation->buffer(), requested);
     };
   }
@@ -576,7 +592,9 @@ public:
     auto allocation = buffer->current();
     uint64_t encoder_id = currentEncoder()->id;
     DXMT_RESOURCE_RESIDENCY requested = GetResidencyMask<kind>(stage, read, write);
-    if (CheckResourceResidency(buffer->residency(viewId, allocation), encoder_id, requested)) {
+    if (CheckResourceResidency(
+            buffer->residency(viewId, allocation), encoder_id, requested, stage == PipelineStage::Compute
+        )) {
       makeResident<stage, kind>(buffer->view(viewId, allocation), requested);
     };
   }
@@ -587,7 +605,7 @@ public:
     uint64_t encoder_id = currentEncoder()->id;
     DXMT_RESOURCE_RESIDENCY requested = GetResidencyMask<kind>(stage, read, write);
     auto &view = texture->view(viewId, allocation);
-    if (CheckResourceResidency(view.residency, encoder_id, requested)) {
+    if (CheckResourceResidency(view.residency, encoder_id, requested, stage == PipelineStage::Compute)) {
       makeResident<stage, kind>(view.texture, requested);
     };
   }
@@ -668,7 +686,8 @@ public:
     return (new (allocate_cpu_heap(sizeof(T), alignof(T))) T());
   };
 
-  void present(Rc<Texture> &texture, Rc<Presenter> &presenter, double after, DXMTPresentMetadata metadata);
+  void present(Rc<Texture> &texture, Rc<Presenter> &presenter, double after, DXMTPresentMetadata metadata,
+               bool madeira_made = false);   /* madeira-bcd frames made */
 
   void upscale(Rc<Texture> &texture, Rc<Texture> &upscaled, WMT::Reference<WMT::FXSpatialScaler> &scaler);
 
@@ -699,6 +718,10 @@ public:
   void clearColor(Rc<Texture> &&texture, unsigned viewId, unsigned arrayLength, WMTClearColor color);
   void clearDepthStencil(
       Rc<Texture> &&texture, unsigned viewId, unsigned arrayLength, unsigned flag, float depth, uint8_t stencil
+  );
+  void discardTexture(
+      Rc<Texture> &&texture, unsigned viewId, uint8_t dsv_planar, uint32_t array_length, uint32_t width,
+      uint32_t height, bool whole_resource
   );
   // MADEIRA (WOW64_DESIGN.md section 7.11): the trailing arguments are new and
   // all defaulted, so every existing d3d11 call site keeps its meaning -- a
@@ -759,8 +782,16 @@ public:
   RenderEncoderData *startRenderPass(
       uint8_t dsv_planar_flags, uint8_t dsv_readonly_flags, uint8_t render_target_count, uint64_t argument_buffer_size
   );
-  EncoderData *startComputePass(uint64_t argument_buffer_size);
+  EncoderData *startComputePass(uint64_t argument_buffer_size, bool concurrent = false);
   EncoderData *startBlitPass();
+
+  static bool OptStateDedupEnabled() noexcept;
+  static bool OptEncoderMergeEnabled() noexcept;
+
+  void setRenderPipelineState(WMT::RenderPipelineState pso);
+  void setDepthStencilState(WMT::DepthStencilState dsso, uint32_t stencil_ref);
+  void setBlendFactorAndStencilRef(float r, float g, float b, float a, uint32_t stencil_ref);
+  void setComputePipelineState(WMT::ComputePipelineState pso, const WMTSize &threadgroup_size);
 
   void endPass();
 
@@ -882,6 +913,11 @@ public:
 
   uint32_t tess_num_output_control_point_element;
   uint32_t tess_threads_per_patch;
+  bool ordinary_pso_failed = false;
+  /* madeira-bcd tess-pso-failed-v1 (round 626; tools/patch-dxmt-tess-pso-failed.py): the last tessellation / geometry mesh pipeline
+   * this context set did not compile; the mesh draws of that kind that follow are dropped (d3d11_context_impl.cpp). */
+  bool tess_pso_failed = false;
+  bool gs_pso_failed = false;
 
   EmulatedCommandContext emulated_cmd;
   ClearRenderTargetContext clear_rt_cmd;
@@ -908,6 +944,9 @@ private:
     TextureViewRef dst{};
   };
   ResolveSignatureMatchResult isResolveSignatureMatched(RenderEncoderData *former, ResolveEncoderData *latter);
+  TextureAllocation *ensureNonRenderTextureBacking(TextureAllocation *allocation);
+  TextureAllocation *materializeMemorylessAllocation(TextureAllocation *old_alloc, bool needs_zero_init);
+  void validateAndMaterializeMemoryless(WMT::CommandBuffer cmdbuf, EncoderData **encoders, unsigned encoder_count);
 
   std::array<VertexBufferBinding, kVertexBufferSlots> vbuf_;
   Rc<Buffer> ibuf_;
@@ -926,8 +965,11 @@ private:
   WMT::Reference<WMT::DepthStencilState> depth_resolve_dss_;
   WMTSamplerInfo dummy_sampler_info_;
   WMT::Reference<WMT::Buffer> dummy_cbuffer_;
+  DXMT_RESOURCE_RESIDENCY_STATE dummy_cbuffer_residency_{};
   void *dummy_cbuffer_host_;
   WMTBufferInfo dummy_cbuffer_info_;
+  std::vector<Rc<TextureAllocation>> pending_zero_inits_;
+  opt::EncoderStateDedupCache state_dedup_cache_{};
 
   EncoderData encoder_head = {EncoderType::Null, nullptr};
   EncoderData *encoder_last = &encoder_head;

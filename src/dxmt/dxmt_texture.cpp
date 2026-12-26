@@ -3,6 +3,7 @@
 #include "log/log.hpp"
 #include "util_env.hpp"
 #include "wsi_platform.hpp"
+#include <algorithm>
 #include <atomic>
 #include <cassert>
 #include "dxmt_mem_census.hpp"
@@ -184,6 +185,7 @@ Texture::Texture(
 
 Rc<TextureAllocation>
 Texture::allocate(Flags<TextureAllocationFlag> flags) {
+  constexpr uint64_t kWMTStorageModeMask = 0x30ull;
   WMTResourceOptions options = WMTResourceStorageModeShared;
   WMTTextureInfo info = info_; // copy
   info.mach_port = 0;
@@ -198,6 +200,32 @@ Texture::allocate(Flags<TextureAllocationFlag> flags) {
   }
   if (flags.test(TextureAllocationFlag::GpuManaged)) {
     options |= WMTResourceStorageModeManaged;
+  }
+  if (flags.test(TextureAllocationFlag::Memoryless)) {
+    if (!bytes_per_image_ && !flags.test(TextureAllocationFlag::Shared) && !isMemorylessDisqualified() &&
+        device_.supportsFamily(WMTGPUFamilyApple5)) {
+      info.options = static_cast<WMTResourceOptions>(
+          (static_cast<uint64_t>(options) & ~kWMTStorageModeMask) |
+          static_cast<uint64_t>(WMTResourceStorageModeMemoryless)
+      );
+      auto texture = device_.newTexture(info);
+      if (texture) {
+        Flags<TextureAllocationFlag> ml_flags = flags;
+        ml_flags.clr(TextureAllocationFlag::GpuManaged);
+        ml_flags.set(TextureAllocationFlag::GpuPrivate);
+        ml_flags.set(TextureAllocationFlag::Memoryless);
+        auto *ta = new TextureAllocation(this, std::move(texture), info, ml_flags);
+        ta->census_owner_ = MEMOWN_TEX_PRIVATE;
+        ta->census_bytes_ = 0;
+        return ta;
+      }
+      disqualifyMemoryless();
+    }
+    flags.clr(TextureAllocationFlag::Memoryless);
+    flags.set(TextureAllocationFlag::GpuPrivate);
+    options = static_cast<WMTResourceOptions>(
+        (static_cast<uint64_t>(options) & ~kWMTStorageModeMask) | static_cast<uint64_t>(WMTResourceStorageModePrivate)
+    );
   }
   info.options = options;
   if (bytes_per_image_) {
@@ -216,11 +244,21 @@ Texture::allocate(Flags<TextureAllocationFlag> flags) {
     return ta;
   }
   auto texture = flags.test(TextureAllocationFlag::Shared) ? device_.newSharedTexture(info) : device_.newTexture(info);
+  // Modified by BCD (2026-12-02, internal DXMT texture bounds)
+  const uint64_t allocated_bytes = texture ? mem_census_texture_bytes(info) : 0;
   auto *ta = new TextureAllocation(this, std::move(texture), info, flags);
   ta->census_owner_ = MEMOWN_TEX_PRIVATE;                  /* ml677 */
-  ta->census_bytes_ = mem_census_texture_bytes(info);
+  ta->census_bytes_ = allocated_bytes;
   mem_census_add(MEMOWN_TEX_PRIVATE, ta->census_bytes_);
   return ta;
+}
+
+Rc<TextureAllocation>
+Texture::allocatePrivateFallback(Flags<TextureAllocationFlag> flags) {
+  disqualifyMemoryless();
+  flags.clr(TextureAllocationFlag::Memoryless);
+  flags.set(TextureAllocationFlag::GpuPrivate);
+  return allocate(flags);
 }
 
 Rc<TextureAllocation>
@@ -379,13 +417,31 @@ void Texture::decRef(){
     delete this;
 };
 
+namespace {
+dxmt::mutex g_rtp_registry_mutex;
+std::vector<RenamableTexturePool *> g_rtp_registry;
+} // namespace
+
 RenamableTexturePool::RenamableTexturePool(
     Texture *texture, size_t capacity, Flags<TextureAllocationFlag> allocation_flags
 ) :
     texture_(texture),
     allocations_(capacity, nullptr),
+    last_used_seq_(capacity, 0),
     allocation_flags_(allocation_flags),
-    capacity_(capacity) {}
+    capacity_(capacity) {
+  std::lock_guard<dxmt::mutex> reg_lock(g_rtp_registry_mutex);
+  g_rtp_registry.push_back(this);
+}
+
+RenamableTexturePool::~RenamableTexturePool() {
+  std::lock_guard<dxmt::mutex> reg_lock(g_rtp_registry_mutex);
+  auto it = std::find(g_rtp_registry.begin(), g_rtp_registry.end(), this);
+  if (it != g_rtp_registry.end()) {
+    *it = g_rtp_registry.back();
+    g_rtp_registry.pop_back();
+  }
+}
 
 void
 RenamableTexturePool::incRef() {
@@ -399,15 +455,96 @@ RenamableTexturePool::decRef() {
 };
 
 Rc<TextureAllocation>
-RenamableTexturePool::getNext(uint64_t frame) {
-  if (frame > last_frame_) {
-    last_frame_ = frame;
+RenamableTexturePool::getNext(uint64_t seq_id) {
+  std::lock_guard<dxmt::mutex> lock(mutex_);
+  if (seq_id > last_frame_) {
+    last_frame_ = seq_id;
     current_index_ = 0;
   }
+  if (allocation_flags_.test(TextureAllocationFlag::Memoryless) && texture_->isMemorylessDisqualified()) {
+    allocation_flags_.clr(TextureAllocationFlag::Memoryless);
+    allocation_flags_.set(TextureAllocationFlag::GpuPrivate);
+  }
   auto current_index = current_index_++ % capacity_;
-  if (!allocations_[current_index].ptr())
+  if (!allocations_[current_index].ptr()) {
     allocations_[current_index] = texture_->allocate(allocation_flags_);
+  } else if (allocations_[current_index]->flags().test(TextureAllocationFlag::Memoryless) &&
+             texture_->isMemorylessDisqualified()) {
+    if (allocations_[current_index]->materialized_private.ptr())
+      allocations_[current_index] = allocations_[current_index]->materialized_private;
+    else
+      allocations_[current_index] = texture_->allocate(allocation_flags_);
+  }
+  last_used_seq_[current_index] = std::max(last_frame_, seq_id);
+  active_ = allocations_[current_index].ptr();
   return allocations_[current_index];
+}
+
+size_t
+RenamableTexturePool::trimLocked(
+    uint64_t coherent_seq_id, opt::MemoryPressureTier pressure, std::vector<Rc<TextureAllocation>> &out
+) {
+  if (pressure < opt::MemoryPressureTier::Warn)
+    return 0;
+  const size_t keep_idle = opt::RenamableTexturePoolKeepIdle(pressure);
+  std::vector<std::pair<uint64_t, size_t>> evictable;
+  evictable.reserve(allocations_.size());
+  for (size_t i = 0; i < allocations_.size(); ++i) {
+    auto &slot = allocations_[i];
+    if (!slot.ptr())
+      continue;
+    const uint64_t alloc_seq = slot->lastRetainedSeqId();
+    // Protect initial getNext(0) slots before the main queue retains them.
+    if (last_used_seq_[i] == 0 && alloc_seq == 0)
+      continue;
+    const bool is_active = (slot.ptr() == active_);
+    if (opt::ShouldEvictRenamableSlot(last_used_seq_[i], alloc_seq, coherent_seq_id, is_active, pressure)) {
+      evictable.emplace_back(std::max(last_used_seq_[i], alloc_seq), i);
+    }
+  }
+  if (evictable.size() <= keep_idle)
+    return 0;
+  const size_t drop_count = evictable.size() - keep_idle;
+  std::sort(evictable.begin(), evictable.end(), [](const auto &a, const auto &b) {
+    return a.first < b.first;
+  });
+  out.reserve(out.size() + drop_count);
+  for (size_t k = 0; k < drop_count; ++k) {
+    const size_t idx = evictable[k].second;
+    out.push_back(std::move(allocations_[idx]));
+    last_used_seq_[idx] = 0;
+  }
+  return drop_count;
+}
+
+size_t
+RenamableTexturePool::trim(uint64_t coherent_seq_id, opt::MemoryPressureTier pressure) {
+  std::vector<Rc<TextureAllocation>> trimmed_release;
+  size_t dropped = 0;
+  {
+    std::lock_guard<dxmt::mutex> lock(mutex_);
+    dropped = trimLocked(coherent_seq_id, pressure, trimmed_release);
+  }
+  trimmed_release.clear();
+  return dropped;
+}
+
+size_t
+RenamableTexturePool::trimAll(uint64_t coherent_seq_id, opt::MemoryPressureTier pressure) {
+  if (pressure < opt::MemoryPressureTier::Warn)
+    return 0;
+  std::vector<Rc<TextureAllocation>> trimmed_release;
+  size_t total_dropped = 0;
+  {
+    std::lock_guard<dxmt::mutex> reg_lock(g_rtp_registry_mutex);
+    for (RenamableTexturePool *pool : g_rtp_registry) {
+      std::lock_guard<dxmt::mutex> lock(pool->mutex_);
+      total_dropped += pool->trimLocked(coherent_seq_id, pressure, trimmed_release);
+    }
+  }
+  // Release TextureAllocations outside both registry and instance locks.
+  trimmed_release.clear();
+  return total_dropped;
 }
 
 } // namespace dxmt

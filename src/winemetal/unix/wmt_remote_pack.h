@@ -158,7 +158,8 @@ wmtw_pack_render(const struct wmtcmd_base *head, struct wmtw_packer *p,
         }
         case WMTRenderCommandSetViewports: {
             const struct wmtcmd_render_setviewports *b = (const void *)c;
-            if (b->viewport_count > WMTW_MAX_ARRAY_COUNT) FAIL(WMTW_PACK_BAD_ARRAY_COUNT);
+            WMTW_ASSERT(sizeof(b->viewport_count) == 1 && UINT8_MAX <= WMTW_MAX_ARRAY_COUNT,
+                        "viewport count needs a runtime check against the wire limit");
             ALLOC(setviewports, WMTW_OP_SetViewports);
             uint32_t bytes = (uint32_t)b->viewport_count * (uint32_t)sizeof(struct wmtw_viewport);
             w->viewports_offset = wmtw_side_put(p, b->viewports.ptr, bytes);
@@ -168,7 +169,8 @@ wmtw_pack_render(const struct wmtcmd_base *head, struct wmtw_packer *p,
         }
         case WMTRenderCommandSetScissorRects: {
             const struct wmtcmd_render_setscissorrects *b = (const void *)c;
-            if (b->rect_count > WMTW_MAX_ARRAY_COUNT) FAIL(WMTW_PACK_BAD_ARRAY_COUNT);
+            WMTW_ASSERT(sizeof(b->rect_count) == 1 && UINT8_MAX <= WMTW_MAX_ARRAY_COUNT,
+                        "scissor count needs a runtime check against the wire limit");
             ALLOC(setscissorrects, WMTW_OP_SetScissorRects);
             uint32_t bytes = (uint32_t)b->rect_count * (uint32_t)sizeof(struct wmtw_scissor);
             w->scissors_offset = wmtw_side_put(p, b->scissor_rects.ptr, bytes);

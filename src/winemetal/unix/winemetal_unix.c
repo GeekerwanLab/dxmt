@@ -8013,6 +8013,13 @@ struct SM50_SHADER_PSO_PIXEL_SHADER_DATA32 {
   uint32_t unorm_output_reg_mask;
 };
 
+struct SM50_SHADER_PSO_VERTEX_INTERFACE_DATA32 {
+  uint32_t next;
+  enum SM50_SHADER_COMPILATION_ARGUMENT_TYPE type;
+  uint32_t vertex_bytecode;
+  uint32_t vertex_bytecode_size;
+};
+
 struct SM50_SHADER_GS_PASS_THROUGH_DATA32 {
   uint32_t next;
   enum SM50_SHADER_COMPILATION_ARGUMENT_TYPE type;
@@ -8084,6 +8091,17 @@ sm50_compilation_argument32_convert(
       data->disable_depth_output = src->disable_depth_output;
       data->sample_mask = src->sample_mask;
       data->dual_source_blending = src->dual_source_blending;
+      break;
+    }
+    case SM50_SHADER_PSO_VERTEX_INTERFACE: {
+      const struct SM50_SHADER_PSO_VERTEX_INTERFACE_DATA32 *src = (const void *)args32;
+      struct SM50_SHADER_PSO_VERTEX_INTERFACE_DATA *data = malloc(sizeof(*data));
+      last_arg->next = data;
+      last_arg = (void *)data;
+      last_arg->next = NULL;
+      data->type = src->type;
+      data->vertex_bytecode = UInt32ToPtr(src->vertex_bytecode);
+      data->vertex_bytecode_size = src->vertex_bytecode_size;
       break;
     }
     case SM50_SHADER_IA_INPUT_LAYOUT: {

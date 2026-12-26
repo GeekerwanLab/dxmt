@@ -167,6 +167,10 @@ public:
 
     preferred_max_frame_rate =
         Config::getInstance().getOption<int>("d3d11.preferredMaxFrameRate", 0);
+    commit_before_present_ =
+        Config::getInstance().getOption<int>("d3d11.commitBeforePresent", 1) != 0;
+    WARN("[present] ml1175 commitBeforePresent=", commit_before_present_ ? 1 : 0,
+         " (d3d11.commitBeforePresent=0 records the present into the frame's last chunk)");
     wsi::WsiMode current_mode;
     if (wsi::getCurrentDisplayMode(monitor_, &current_mode) &&
         current_mode.refreshRate.denominator != 0 &&
@@ -174,8 +178,6 @@ public:
       init_refresh_rate_ = (double)current_mode.refreshRate.numerator /
                            (double)current_mode.refreshRate.denominator;
     }
-
-    handle_alt_tab_ = Config::getInstance().getOption<bool>("dxgi.handleAltTab", false);
 
     hud.initialize(GetVersionDescriptionText(device_->GetDirectXVersion(), device_->GetFeatureLevel()));
 
@@ -438,7 +440,7 @@ public:
   GetFullscreenState(BOOL *pFullscreen, IDXGIOutput **ppTarget) final {
     HRESULT hr = S_OK;
 
-    if (handle_alt_tab_ && !fullscreen_desc_.Windowed && !wsi::isForeground(hWnd))
+    if (!fullscreen_desc_.Windowed && !wsi::isForeground(hWnd))
       SetFullscreenState(FALSE, nullptr);
 
     if (pFullscreen != nullptr)
@@ -527,7 +529,7 @@ public:
       info.output_width = desc_.Width * scale_factor;
       info.color_format = backbuffer_->texture()->pixelFormat();
       info.output_format =upscaled_backbuffer_->texture()->pixelFormat();
-      metalfx_scaler = new SpatialScaler(device_->GetMTLDevice(), info);
+      metalfx_scaler = device_->GetMTLDevice().newSpatialScaler(info);
       D3D11_ASSERT(metalfx_scaler && "otherwise metalfx failed to initialize");
     }
 
@@ -734,14 +736,53 @@ public:
     if (SyncInterval > 4)
       return DXGI_ERROR_INVALID_CALL;
 
+    /* iOS-Madeira 2026-07-03: [PRESENT_GAP] — attribute the exactly-20-FPS
+     * ceiling. Splits each frame into time spent INSIDE Present1 (our
+     * present path: SyncFrame wait, Commit, PresentBoundary) vs OUTSIDE
+     * (game sim/render/its own frame limiter). gap≈50ms with inside≈0 ⇒
+     * the game paces itself between presents; inside≈50ms ⇒ we block.
+     * Also logs the SyncInterval the game passes (3 @60Hz would = 20). */
+    {
+      auto now = std::chrono::steady_clock::now();
+      if (madeira_gap_last_entry_.time_since_epoch().count() != 0) {
+        double gap_ms = std::chrono::duration<double, std::milli>(now - madeira_gap_last_entry_).count();
+        madeira_gap_sum_ms_ += gap_ms;
+        madeira_gap_max_ms_ = std::max(madeira_gap_max_ms_, gap_ms);
+      }
+      madeira_gap_last_entry_ = now;
+      madeira_gap_sync_min_ = std::min(madeira_gap_sync_min_, SyncInterval);
+      madeira_gap_sync_max_ = std::max(madeira_gap_sync_max_, SyncInterval);
+      if ((++madeira_gap_count_ % 64) == 0) {
+        Logger::info(std::format(
+            "[PRESENT_GAP] #{} gap_avg={:.1f}ms gap_max={:.1f}ms inside_avg={:.1f}ms "
+            "inside_max={:.1f}ms sync_interval={}..{}",
+            madeira_gap_count_, madeira_gap_sum_ms_ / 64.0, madeira_gap_max_ms_,
+            madeira_inside_sum_ms_ / 64.0, madeira_inside_max_ms_,
+            madeira_gap_sync_min_, madeira_gap_sync_max_));
+        madeira_gap_sum_ms_ = 0; madeira_gap_max_ms_ = 0;
+        madeira_inside_sum_ms_ = 0; madeira_inside_max_ms_ = 0;
+        madeira_gap_sync_min_ = ~0u; madeira_gap_sync_max_ = 0;
+      }
+    }
+
     HRESULT hr = S_OK;
+#ifdef DXMT_IOS
+    // iOS has no real window manager, so wsi::isMinimized / isForeground
+    // return meaningless values. Treat the single iOS surface as always
+    // visible + foregrounded.
+    bool window_minimized = false;
+#else
     bool window_minimized = wsi::isMinimized(hWnd);
+#endif
     if ((window_minimized || desc_.Width == 0 || desc_.Height == 0)
         // MSDN: You will not receive DXGI_STATUS_OCCLUDED if you're using a flip model swap chain.
         && desc_.SwapEffect <= DXGI_SWAP_EFFECT_SEQUENTIAL)
       hr = DXGI_STATUS_OCCLUDED;
-    bool should_exit_fs = handle_alt_tab_ // At the moment this is still broken for certain games
-                          && !fullscreen_desc_.Windowed && !window_minimized && !wsi::isForeground(hWnd);
+#ifdef DXMT_IOS
+    bool should_exit_fs = false;
+#else
+    bool should_exit_fs = !fullscreen_desc_.Windowed && !window_minimized && !wsi::isForeground(hWnd);
+#endif
     if (hr == S_OK && should_exit_fs)
       hr = DXGI_STATUS_OCCLUDED;
     if (PresentFlags & DXGI_PRESENT_TEST)
@@ -766,6 +807,22 @@ public:
                  preferred_max_frame_rate ? 1.0 / preferred_max_frame_rate : 0);
 
     auto &cmd_queue = device_->GetDXMTDevice().queue();
+    /* ml1175: SUBMIT THE FRAME BEFORE ITS PRESENT.
+     *
+     * The encode thread turns one chunk into one Metal command buffer and
+     * commits it only after encoding all of it, and encoding the present
+     * blocks in nextDrawable until the display hands a drawable back. With
+     * the present recorded into the frame's last chunk, the draws since the
+     * previous commit (the frame's tail) therefore start on the GPU only once
+     * a drawable is free, and the frame is ready several ms after that --
+     * too late for the next refresh. Metro 2033 at the 60 FPS cap: the encode
+     * thread waited 15-23 ms a frame in nextDrawable with the GPU 30-45% busy
+     * and many frames stayed on glass for two refreshes: 41-50 FPS, while
+     * uncapped the same scenes ran at 62-100 FPS. Committing the tail here
+     * lets the GPU draw it during the drawable wait; the present then only
+     * adds the blit. */
+    if (commit_before_present_ && cmd_queue.CurrentChunk()->hasCommands())
+      device_context_->Commit();
     auto chunk = cmd_queue.CurrentChunk();
     chunk->signal_frame_latency_fence_ = cmd_queue.CurrentFrameSeq();
     if (target_) {
@@ -806,6 +863,13 @@ public:
     lock.unlock(); // since PresentBoundary() will and should only stall current thread
 
     cmd_queue.PresentBoundary();
+
+    {
+      double inside_ms = std::chrono::duration<double, std::milli>(
+          std::chrono::steady_clock::now() - madeira_gap_last_entry_).count();
+      madeira_inside_sum_ms_ += inside_ms;
+      madeira_inside_max_ms_ = std::max(madeira_inside_max_ms_, inside_ms);
+    }
 
     return hr;
   };
@@ -854,7 +918,7 @@ public:
     hud.printLine(std::format(
         "Sync:   {:2} {:4.1f}  {:2} {:4.1f} {:2}", std::min(frame.sync_count, 99u),
         std::min(average.sync_interval.count() / 1000000.0, 99.9), std::min(statistics.max().event_stall, 99u),
-        std::min(average.present_latency_interval.count() / 1000000.0, 99.9), frame.latency
+        std::min(average.present_lantency_interval.count() / 1000000.0, 99.9), frame.latency
     ));
     hud.printLine(std::format(
         "Encode: {:4.1f}+{:4.1f}+{:4.1f}={:4.1f}", std::min(average.encode_prepare_interval.count() / 1000000.0, 99.9),
@@ -867,6 +931,32 @@ public:
         std::min(frame.render_pass_optimized, 999u),
         std::min(frame.clear_pass_count - frame.clear_pass_optimized, 999u), std::min(frame.clear_pass_optimized, 99u)
     ));
+
+    /* iOS-Madeira 2026-07-03: dump the same frame statistics to the log every
+     * 64 frames — the HUD is invisible without MTL_HUD_ENABLED, and these
+     * numbers split the measured ~10-12ms-per-draw frame cost into
+     * game/encode/commit/GPU-sync so the bottleneck is attributable from a
+     * pulled device log alone. Averages are per-frame, in ms. */
+    {
+      static uint64_t madeira_stats_frame = 0;
+      if ((++madeira_stats_frame % 64) == 0) {
+        Logger::info(std::format(
+            "[FRAME_STATS] #{} cmdbufs={} commit_avg={:.2f}ms sync_cnt={} sync_avg={:.2f}ms "
+            "event_stall_max={} latency_avg={:.2f}ms enc_prep={:.2f}ms enc_flush={:.2f}ms "
+            "drawable_block={:.2f}ms renderpass={}+{} clear={}+{}",
+            madeira_stats_frame, frame.command_buffer_count,
+            average.commit_interval.count() / 1000000.0,
+            frame.sync_count,
+            average.sync_interval.count() / 1000000.0,
+            statistics.max().event_stall,
+            average.present_lantency_interval.count() / 1000000.0,
+            average.encode_prepare_interval.count() / 1000000.0,
+            average.encode_flush_interval.count() / 1000000.0,
+            average.drawable_blocking_interval.count() / 1000000.0,
+            frame.render_pass_count - frame.render_pass_optimized, frame.render_pass_optimized,
+            frame.clear_pass_count - frame.clear_pass_optimized, frame.clear_pass_optimized));
+      }
+    }
     {
       /* scaler info */
       auto &info = frame.last_scaler_info;
@@ -895,57 +985,31 @@ public:
 
   HRESULT
   STDMETHODCALLTYPE
-  GetRestrictToOutput(IDXGIOutput **ppRestrictToOutput) final {
-    InitReturnPtr(ppRestrictToOutput);
-    ERR("DXGISwapChain1::GetRestrictToOutput: not implemented");
-    return E_NOTIMPL;
-  };
+  GetRestrictToOutput(IDXGIOutput **ppRestrictToOutput) final { IMPLEMENT_ME; };
 
   HRESULT
   STDMETHODCALLTYPE
-  SetBackgroundColor(const DXGI_RGBA *pColor) final {
-    ERR("DXGISwapChain1::SetBackgroundColor: not implemented");
-    return E_NOTIMPL;
-  };
+  SetBackgroundColor(const DXGI_RGBA *pColor) final { IMPLEMENT_ME; };
 
   HRESULT
   STDMETHODCALLTYPE
-  GetBackgroundColor(DXGI_RGBA *pColor) final {
-    if (!pColor)
-      return E_INVALIDARG;
-    // TODO(swapchain): check if native returns transparent or opaque black
-    *pColor = {0, 0, 0, 0};
+  GetBackgroundColor(DXGI_RGBA *pColor) final { IMPLEMENT_ME; };
+
+  HRESULT
+  STDMETHODCALLTYPE
+  SetRotation(DXGI_MODE_ROTATION Rotation) final { IMPLEMENT_ME; };
+
+  HRESULT
+  STDMETHODCALLTYPE
+  GetRotation(DXGI_MODE_ROTATION *pRotation) final { IMPLEMENT_ME; };
+
+  HRESULT STDMETHODCALLTYPE SetSourceSize(UINT width, UINT height) override {
+    IMPLEMENT_ME
     return S_OK;
   };
 
-  HRESULT
-  STDMETHODCALLTYPE
-  SetRotation(DXGI_MODE_ROTATION Rotation) final {
-    ERR("DXGISwapChain1::SetRotation: not implemented");
-    return E_NOTIMPL;
-  };
-
-  HRESULT
-  STDMETHODCALLTYPE
-  GetRotation(DXGI_MODE_ROTATION *pRotation) final {
-    if (!pRotation)
-      return E_INVALIDARG;
-    *pRotation = DXGI_MODE_ROTATION_IDENTITY;
-    return S_OK;
-  };
-
-  HRESULT STDMETHODCALLTYPE
-  SetSourceSize(UINT Width, UINT Height) override {
-    ERR("DXGISwapChain2::SetSourceSize: not implemented");
-    return E_NOTIMPL;
-  };
-
-  HRESULT STDMETHODCALLTYPE
-  GetSourceSize(UINT *pWidth, UINT *pHeight) override {
-    if (pWidth)
-      *pWidth = desc_.Width;
-    if (pHeight)
-      *pHeight = desc_.Height;
+  HRESULT STDMETHODCALLTYPE GetSourceSize(UINT *width, UINT *height) override {
+    IMPLEMENT_ME
     return S_OK;
   };
 
@@ -987,14 +1051,12 @@ public:
 
   HRESULT STDMETHODCALLTYPE
   SetMatrixTransform(const DXGI_MATRIX_3X2_F *matrix) override {
-    ERR("DXGISwapChain2::SetMatrixTransform: not implemented");
-    return E_NOTIMPL;
+    return DXGI_ERROR_INVALID_CALL;
   };
 
   HRESULT STDMETHODCALLTYPE
   GetMatrixTransform(DXGI_MATRIX_3X2_F *matrix) override {
-    ERR("DXGISwapChain2::GetMatrixTransform: not implemented");
-    return E_NOTIMPL;
+    return DXGI_ERROR_INVALID_CALL;
   };
 
   HRESULT STDMETHODCALLTYPE CheckColorSpaceSupport(
@@ -1008,7 +1070,7 @@ public:
   };
 
   UINT STDMETHODCALLTYPE GetCurrentBackBufferIndex() override {
-    // TODO(swapchain): can be non-zero once sequential swapchain is implemented
+    // should always 0?
     return 0;
   }
 
@@ -1064,6 +1126,14 @@ private:
   IMTLD3D11DeviceContext* device_context_;
   Com<D3D11ResourceCommon, false> backbuffer_;
   HANDLE present_semaphore_;
+
+  /* [PRESENT_GAP] accumulators — Present1 is only called from the game
+   * thread, so plain members are fine. */
+  std::chrono::steady_clock::time_point madeira_gap_last_entry_{};
+  uint64_t madeira_gap_count_ = 0;
+  double madeira_gap_sum_ms_ = 0, madeira_gap_max_ms_ = 0;
+  double madeira_inside_sum_ms_ = 0, madeira_inside_max_ms_ = 0;
+  UINT madeira_gap_sync_min_ = ~0u, madeira_gap_sync_max_ = 0;
   std::unique_ptr<CpuFence> frame_latency_fence_;
   HWND hWnd;
   HMONITOR monitor_;
@@ -1073,14 +1143,13 @@ private:
   DXGI_COLOR_SPACE_TYPE colorspace_ = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
   double init_refresh_rate_ = DBL_MAX;
   int preferred_max_frame_rate = 0;
+  bool commit_before_present_ = true;   /* ml1175 */
   HUDState hud;
   Rc<Presenter> presenter;
   ModeSetGuard modeset_guard_;
   dxmt::mutex mutex_;
 
-  bool handle_alt_tab_;
-
-  std::conditional<EnableMetalFX, Rc<SpatialScaler>, std::monostate>::type metalfx_scaler;
+  std::conditional<EnableMetalFX, WMT::Reference<WMT::FXSpatialScaler>, std::monostate>::type metalfx_scaler;
   std::conditional<EnableMetalFX, Com<D3D11ResourceCommon>, std::monostate>::type upscaled_backbuffer_;
   float scale_factor = 1.0;
 };
@@ -1096,12 +1165,9 @@ CreateSwapChain(
     return DXGI_ERROR_INVALID_CALL;
   InitReturnPtr(ppSwapChain);
 
-  DWORD window_process_id;
-  GetWindowThreadProcessId(hWnd, &window_process_id);
-  if (GetProcessId(GetCurrentProcess()) != window_process_id) {
-    ERR("CreateSwapChain: cross-process swapchain not supported yet");
-    return E_FAIL;
-  }
+  /* Madeira-iOS: Wine runs the game as a thread inside the host app, so the
+   * HWND's "process" and GetCurrentProcess() can legitimately disagree in
+   * ways that don't map to a real cross-process scenario. Skip the check. */
 
   Com<IMTLDXGIDevice> layer_factory;
   if (FAILED(pDevice->QueryInterface(IID_PPV_ARGS(&layer_factory)))) {

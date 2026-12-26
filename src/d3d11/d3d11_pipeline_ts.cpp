@@ -4,6 +4,9 @@
 #include "d3d11_pipeline.hpp"
 #include "d3d11_shader.hpp"
 #include "log/log.hpp"
+#include "util_futex.hpp"
+#include "config/config.hpp"   /* ml867 */
+#include <atomic>
 #include "thread.hpp"
 
 namespace dxmt {
@@ -63,7 +66,7 @@ public:
   }
 
   void GetPipeline(MTL_COMPILED_TESSELLATION_MESH_PIPELINE *pPipeline) final {
-    ready_.wait(false, std::memory_order_acquire);
+    dxmt::atomic_wait(ready_, false, std::memory_order_acquire);
     *pPipeline = {state_rasterization_, hull_reflection.NumOutputElement,
                   hull_reflection.ThreadsPerPatch};
   }
@@ -145,10 +148,32 @@ public:
 
     {
       std::lock_guard<dxmt::mutex> lock(ts_global_mutex);
+      /* ml867: see d3d11_pipeline_gs.cpp -- with d3d11.noMeshShaders=1 the mesh
+       * pipeline is never compiled, so a driver-compiler abort on the host
+       * cannot take the process down; the draws that needed it are skipped. */
+      {
+        static const int no_mesh = Config::getInstance().getOption<int>("d3d11.noMeshShaders", 0);
+        if (no_mesh) {
+          static std::atomic<uint32_t> suppressed{0};
+          uint32_t n = suppressed.fetch_add(1, std::memory_order_relaxed) + 1;
+          if (n == 1 || (n & 0x3F) == 0)
+            ERR("[mesh-skip] ml867 suppressed ", n, " TESSELLATION mesh pipeline compile(s) (d3d11.noMeshShaders=1)");
+          return this;
+        }
+      }
       state_rasterization_ =
           device_->GetMTLDevice().newRenderPipelineState(info, err);
     }
     if (state_rasterization_ == nullptr) {
+      /* ml754: classify -- see the GEOMETRY counterpart in
+       * d3d11_pipeline_gs.cpp. Tessellation needs hull, tess-coord, domain and
+       * compaction stages, so it is a far larger fallback to build than the
+       * geometry path; this counter decides whether it is required at all. */
+      {
+        static std::atomic<uint32_t> n{0};
+        ERR("[mesh-fail] ml754 kind=TESSELLATION #",
+            n.fetch_add(1, std::memory_order_relaxed) + 1);
+      }
       ERR("Failed to create tessellation raster PSO: ",
           err.description().getUTF8String());
     }
@@ -160,7 +185,7 @@ public:
 
   void SetIsDone(bool state) {
     ready_.store(state);
-    ready_.notify_all();
+    dxmt::atomic_notify_all(ready_);
   }
 
 private:

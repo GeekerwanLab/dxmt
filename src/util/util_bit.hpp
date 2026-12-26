@@ -10,13 +10,18 @@
 
 #pragma once
 
-#if (defined(__x86_64__) && !defined(__arm64ec__)) || (defined(_M_X64) && !defined(_M_ARM64EC)) \
-    || defined(__i386__) ||  defined(_M_IX86)
+/* ARM64EC must be detected BEFORE x86_64 because the arm64ec-w64-mingw32
+ * toolchain defines both __x86_64__ and __arm64ec__/__AARCH64EL__ — the
+ * code generated is ARM64, so x86 intrinsics aren't usable. Treat as ARM64. */
+#if defined(__arm64ec__) || defined(_M_ARM64EC)
+#define DXMT_ARCH_ARM64
+#elif defined(__x86_64__) || defined(_M_X64) || defined(__i386__) ||           \
+    defined(_M_IX86)
 #define DXMT_ARCH_X86
 #if defined(__x86_64__) || defined(_M_X64)
 #define DXMT_ARCH_X86_64
 #endif
-#elif defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC)
+#elif defined(__aarch64__) || defined(_M_ARM64)
 #define DXMT_ARCH_ARM64
 #else
 #error "Unknown CPU Architecture"
@@ -326,8 +331,6 @@ public:
   }
 
   constexpr uint64_t &qword(uint64_t idx) { return m_qwords[idx]; }
-
-  constexpr uint64_t qword(uint64_t idx) const { return m_qwords[idx]; }
 
   constexpr size_t bitCount() { return Bits; }
 

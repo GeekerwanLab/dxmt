@@ -11,7 +11,7 @@
 #define STATIC_ASSERT(x)
 #endif
 
-#ifdef _WIN32
+#ifndef DXMT_NATIVE
 #define WINEMETAL_IMPORT __declspec(dllimport)
 #else
 #define WINEMETAL_IMPORT
@@ -121,6 +121,13 @@ enum WMTResourceOptions : uint64_t {
   WMTResourceOptionCPUCacheModeDefault = 0,
   WMTResourceOptionCPUCacheModeWriteCombined = 1,
 };
+
+#ifdef DXMT_IOS
+/* iOS Metal has no Managed storage mode — unified memory means Shared gives
+ * the same CPU+GPU read/write semantics without needing didModifyRange:.
+ * Remap at the symbol level so all existing DXMT call sites just work. */
+#define WMTResourceStorageModeManaged WMTResourceStorageModeShared
+#endif
 
 struct WMTMemoryPointer {
   void *ptr;
@@ -668,9 +675,7 @@ struct WMTRenderPassInfo {
   struct WMTDepthAttachmentInfo depth;
   struct WMTStencilAttachmentInfo stencil;
   uint8_t default_raster_sample_count;
-  uint8_t render_target_array_length;
-  uint8_t tile_width;
-  uint8_t tile_height;
+  uint16_t render_target_array_length;
   uint32_t render_target_height;
   uint32_t render_target_width;
   obj_handle_t visibility_buffer;
@@ -862,7 +867,16 @@ enum WMTBlitCommandType : uint16_t {
   WMTBlitCommandWaitForFence,
   WMTBlitCommandUpdateFence,
   WMTBlitCommandFillBuffer,
-  WMTBlitCommandResolveCounters,
+  /* MADEIRA (WOW64_DESIGN.md section 7.11): appended for the Direct3D 9
+   * frontend's StretchRect scale path. The four Reserved slots keep the
+   * values aligned with the upstream v0.4-d3d9 tag (ResolveCounters,
+   * CopyFromBufferToTextureWithBlitOption, CopyFromTextureToBufferWithBlitOption
+   * and ResetCommandsInBuffer there); nothing emits or decodes them. */
+  WMTBlitCommandReserved9,
+  WMTBlitCommandReserved10,
+  WMTBlitCommandReserved11,
+  WMTBlitCommandReserved12,
+  WMTBlitCommandOptimizeContentsForGPUAccess,
 };
 
 struct wmtcmd_base {
@@ -931,6 +945,8 @@ struct wmtcmd_blit_copy_from_texture_to_buffer {
   uint64_t offset;
   uint32_t bytes_per_row;
   uint32_t bytes_per_image;
+  uint32_t options;   /* ml1098: MTLBlitOption bits (1 = depth from depth/stencil, 2 = stencil from depth/stencil) */
+  uint32_t reserved2;
 };
 
 struct wmtcmd_blit_generate_mipmaps {
@@ -957,15 +973,13 @@ struct wmtcmd_blit_fillbuffer {
   uint8_t value;
 };
 
-struct wmtcmd_blit_resolvecounters {
+struct wmtcmd_blit_optimize_contents {
   enum WMTBlitCommandType type;
   uint16_t reserved[3];
   struct WMTMemoryPointer next;
-  obj_handle_t sample_buffer;
-  uint32_t start;
-  uint32_t len;
-  obj_handle_t dst_buffer;
-  uint64_t dst_offset;
+  obj_handle_t texture;
+  uint32_t slice;
+  uint32_t level;
 };
 
 WINEMETAL_API void MTLBlitCommandEncoder_encodeCommands(obj_handle_t encoder, const struct wmtcmd_base *cmd_head);
@@ -983,7 +997,6 @@ enum WMTComputeCommandType : uint16_t {
   WMTComputeCommandDispatchThreads,
   WMTComputeCommandWaitForFence,
   WMTComputeCommandUpdateFence,
-  WMTComputeCommandMemoryBarrier,
 };
 
 struct wmtcmd_compute_nop {
@@ -1070,19 +1083,6 @@ struct wmtcmd_compute_fence_op {
   obj_handle_t fence;
 };
 
-enum WMTBarrierScope : uint8_t {
-  WMTBarrierScopeBuffers = 1,
-  WMTBarrierScopeTextures = 2,
-  WMTBarrierScopeRenderTargets = 4,
-};
-
-struct wmtcmd_compute_memory_barrier {
-enum WMTComputeCommandType type;
-  uint16_t reserved[3];
-  struct WMTMemoryPointer next;
-  enum WMTBarrierScope scope;
-};
-
 WINEMETAL_API void MTLComputeCommandEncoder_encodeCommands(obj_handle_t encoder, const struct wmtcmd_base *cmd_head);
 
 enum WMTRenderCommandType : uint16_t {
@@ -1127,7 +1127,25 @@ enum WMTRenderCommandType : uint16_t {
   WMTRenderCommandDXMTTessellationMeshDrawIndexed,
   WMTRenderCommandDXMTTessellationMeshDrawIndirect,
   WMTRenderCommandDXMTTessellationMeshDrawIndexedIndirect,
-  WMTRenderCommandDispatchThreadsPerTile,
+  /* MADEIRA (WOW64_DESIGN.md section 7.11): appended for the Direct3D 9
+   * frontend, which binds textures and samplers through Metal's argument
+   * TABLE rather than an argument buffer -- something d3d11 never needed.
+   * Appended, never inserted: the value is the wire format between this
+   * module's PE and unix halves.
+   *
+   * The three Reserved slots keep the values aligned with the upstream
+   * v0.4-d3d9 tag (DispatchThreadsPerTile, ExecuteCommandsInBuffer and
+   * SetStencilRef there), so a later cherry-pick of those families lands on
+   * the same numbers, the same reasoning as the NULL unix-call slots in
+   * section 7.4 rule 5. Nothing emits or decodes them; an encoder that meets
+   * one falls through to the loud unknown-command path. */
+  WMTRenderCommandReserved41,
+  WMTRenderCommandReserved42,
+  WMTRenderCommandSetBlendFactor,
+  WMTRenderCommandReserved44,
+  WMTRenderCommandSetFragmentSamplerState,
+  WMTRenderCommandSetVertexTexture,
+  WMTRenderCommandSetVertexSamplerState,
 };
 
 struct wmtcmd_render_nop {
@@ -1142,7 +1160,6 @@ enum WMTRenderStages : uint8_t {
   WMTRenderStageTile = 4,
   WMTRenderStageObject = 8,
   WMTRenderStageMesh = 16,
-  WMTRenderStagePreRaster = WMTRenderStageVertex | WMTRenderStageObject | WMTRenderStageMesh,
 };
 
 struct wmtcmd_render_useresource {
@@ -1177,6 +1194,14 @@ struct wmtcmd_render_settexture {
   uint16_t reserved[3];
   struct WMTMemoryPointer next;
   obj_handle_t texture;
+  uint8_t index;
+};
+
+struct wmtcmd_render_setsamplerstate {
+  enum WMTRenderCommandType type;
+  uint16_t reserved[3];
+  struct WMTMemoryPointer next;
+  obj_handle_t sampler;
   uint8_t index;
 };
 
@@ -1297,6 +1322,9 @@ struct wmtcmd_render_draw_indexed_indirect {
   uint64_t indirect_args_offset;
 };
 
+/* reserved[1] == 0x7e55 marks a draw that sets the object threadgroup memory
+ * length at index 0 to reserved[0] first (the converter's tessellation draw
+ * helpers set 15360 bytes). Every producer memsets its commands, so it was 0. */
 struct wmtcmd_render_draw_meshthreadgroups {
   enum WMTRenderCommandType type;
   uint16_t reserved[3];
@@ -1313,6 +1341,12 @@ struct wmtcmd_render_draw_meshthreadgroups_indirect {
   uint64_t indirect_args_offset;
   struct WMTSize object_threadgroup_size;
   struct WMTSize mesh_threadgroup_size;
+};
+
+enum WMTBarrierScope : uint8_t {
+  WMTBarrierScopeBuffers = 1,
+  WMTBarrierScopeTextures = 2,
+  WMTBarrierScopeRenderTargets = 4,
 };
 
 struct wmtcmd_render_memory_barrier {
@@ -1497,14 +1531,6 @@ struct wmtcmd_render_dxmt_tessellation_mesh_draw_indexed_indirect {
   uint32_t patch_per_group;
 };
 
-struct wmtcmd_render_dispatch_threads_per_tile {
-  enum WMTRenderCommandType type;
-  uint16_t reserved[3];
-  struct WMTMemoryPointer next;
-  uint32_t width;
-  uint32_t height;
-};
-
 WINEMETAL_API void MTLRenderCommandEncoder_encodeCommands(obj_handle_t encoder, const struct wmtcmd_base *cmd_head);
 
 WINEMETAL_API enum WMTPixelFormat MTLTexture_pixelFormat(obj_handle_t texture);
@@ -1686,7 +1712,7 @@ enum WMTColorSpace : uint64_t {
 
 WINEMETAL_API bool CGColorSpace_checkColorSpaceSupported(enum WMTColorSpace colorspace);
 
-WINEMETAL_API bool MetalLayer_setColorSpace(obj_handle_t layer, enum WMTColorSpace colorspace);
+WINEMETAL_API bool MetalLayer_setColorSpace(obj_handle_t layer, enum WMTColorSpace colorpsace);
 
 WINEMETAL_API uint32_t WMTGetPrimaryDisplayId();
 
@@ -1880,48 +1906,133 @@ WINEMETAL_API uint64_t MTLDevice_registryID(obj_handle_t device);
 
 WINEMETAL_API bool MTLSharedEvent_waitUntilSignaledValue(obj_handle_t event, uint64_t value, uint64_t timeout);
 
+/* MADEIRA (WOW64_DESIGN.md section 8.4, measurement 2): the empty unix call.
+ *
+ * Section 8 has to decide whether a synchronous 32-bit shim over a native
+ * ARM64 D3D9 frontend can work, and that decision is (D3D9 calls per frame,
+ * from [d3d9-census]) x (cost of ONE unix call). Section 8.4 estimates that
+ * cost at 150-400 ns and then says, in terms: do not build on the estimate.
+ * This is the thing that measures it. The handler returns immediately, so
+ * what a timing loop sees is exactly the crossing -- bridge page, JIT exit,
+ * SpillStaticRegs, HandleSyscall, UnlockJITContext, the table dispatch, and
+ * the whole sequence again in reverse -- and nothing else.
+ *
+ * The argument block is 16 bytes and is neither read nor written, so the
+ * 64-bit and 32-bit tables share the one handler (there is no embedded
+ * pointer to convert -- section 7.4 rule 1 has nothing to do here) and a
+ * 32-bit caller measures the same path a real `_Foo32` thunk would take up to
+ * the point where the thunk starts converting.
+ *
+ * See build/x86-tests/unixcall-bench-x86.c. */
+WINEMETAL_API void WMTNop(uint64_t a, uint64_t b);
+
+
+/* madeira-d3d12: convert application DXIL to a metallib on this machine.
+ * `args` is a struct madeira_ir_convert_args; see madeira_ir_abi.h. Runs
+ * locally in both backends because it touches no Metal object. */
+WINEMETAL_API void MadeiraIRConvert(void *args);
+
+/* madeira-d3d12 (ml859): a render pipeline with a Metal vertex descriptor.
+ * DXMT fetches vertices in shader code and never needed one; shaders from the
+ * Metal Shader Converter take vertex input through [[stage_in]], so the
+ * pipeline must describe the attributes. `format` is the raw MTLVertexFormat
+ * value, `step_function` the raw MTLVertexStepFunction value (0 constant,
+ * 1 per vertex, 2 per instance). Masks say which entries are populated.
+ * Slot 128; remote mode carries the descriptor as a trailing block on the
+ * pipeline-info payload, which older hosts ignore. */
+struct WMTVertexAttributeInfo {
+  uint32_t format;
+  uint32_t offset;
+  uint32_t buffer_index;
+  uint32_t reserved;
+};
+struct WMTVertexBufferLayoutInfo {
+  uint32_t stride;
+  uint32_t step_function;
+  uint32_t step_rate;
+  uint32_t reserved;
+};
+struct WMTVertexDescriptorInfo {
+  struct WMTVertexAttributeInfo attributes[31];
+  struct WMTVertexBufferLayoutInfo layouts[31];
+  uint32_t attribute_mask;
+  uint32_t layout_mask;
+};
 WINEMETAL_API obj_handle_t
-MTLCounterSampleBuffer_newTimestampBuffer(obj_handle_t device, uint32_t sample_count, bool shared);
+MTLDevice_newRenderPipelineStateVD(obj_handle_t device, const struct WMTRenderPipelineInfo *info,
+                                   const struct WMTVertexDescriptorInfo *vd, obj_handle_t *err_out);
 
-WINEMETAL_API void MTLCounterSampleBuffer_resolveCounterRange(
-    obj_handle_t sample_buffer, uint32_t start, uint32_t len, void *data_out, uint64_t data_length
-);
+/* ml880: residency sets (slots 129-132). */
+WINEMETAL_API obj_handle_t MTLDevice_newResidencySet(obj_handle_t device, uint64_t initial_capacity);
+WINEMETAL_API void MTLResidencySet_addAllocation(obj_handle_t set, obj_handle_t allocation);
+WINEMETAL_API void MTLResidencySet_commit(obj_handle_t set);
+/* ml1050: staged like addAllocation; takes effect at the next commit. */
+WINEMETAL_API void MTLResidencySet_removeAllocation(obj_handle_t set, obj_handle_t allocation);
+/* ml1072: placement heaps. size/align a texture would need inside a heap; a
+ * private placement heap; a texture placed at an offset in it. Remote mode
+ * returns 0 for all three (callers fall back to standalone allocations). */
+WINEMETAL_API void MTLDevice_heapTextureSizeAndAlign(obj_handle_t device, const struct WMTTextureInfo *info, uint64_t *size, uint64_t *align);
+WINEMETAL_API obj_handle_t MTLDevice_newPlacementHeap(obj_handle_t device, uint64_t size, enum WMTResourceOptions options);
+WINEMETAL_API obj_handle_t MTLHeap_newTextureAtOffset(obj_handle_t heap, struct WMTTextureInfo *info, uint64_t offset);
+/* ml1145: slots 139-140. Buffers placed in a placement heap, so a D3D12 placed
+ * resource in a DEFAULT heap aliases the heap's memory the way D3D12 does.
+ * Remote mode returns 0 for both (callers fall back to standalone buffers). */
+WINEMETAL_API void MTLDevice_heapBufferSizeAndAlign(obj_handle_t device, uint64_t length, enum WMTResourceOptions options, uint64_t *size, uint64_t *align);
+WINEMETAL_API obj_handle_t MTLHeap_newBufferAtOffset(obj_handle_t heap, struct WMTBufferInfo *info, uint64_t offset);
 
-struct WMTSampleBufferAttachmentInfo {
-  obj_handle_t sample_buffer;
-  uint64_t start_of_encoder_sample_index;
-  uint64_t end_of_encoder_sample_index;
+/* ml1098: madeira runtime control, slot 138. A PE-side runtime has no reach
+ * into the app's sandbox; this is its one door. Ops:
+ *   0  capture poll: ret = frames requested from the UI since the last poll (cleared)
+ *   1  write file: Documents/capture/<name> from ptr/len; ret = 1 on success
+ *   2  config get: madeira.cfg value of key <name> copied into ptr/len (NUL-terminated); ret = 1 when set
+ *   7  ml2000 memory: len = os_proc_available_memory() bytes, ptr = phys_footprint bytes; ret = 1 when known
+ *      (the only op the wow64 entry forwards; 0 in remote mode)
+ * Local in both backends: it never touches a Metal object. */
+struct madeira_ctl_args {
+  uint32_t op;
+  uint32_t ret;
+  uint64_t ptr;
+  uint64_t len;
+  char name[160];
 };
+WINEMETAL_API void MadeiraCtl(struct madeira_ctl_args *args);
+WINEMETAL_API void MTLCommandQueue_addResidencySet(obj_handle_t queue, obj_handle_t set);
 
-WINEMETAL_API obj_handle_t MTLCommandBuffer_blitCommandEncoderWithSampleBuffers(
-    obj_handle_t cmdbuf, struct WMTSampleBufferAttachmentInfo *sample_buffer_attachments,
-    uint64_t num_sample_buffer_attachments
-);
-
-enum WMTCommandBufferProperty : uint32_t {
-  WMTCommandBufferPropertyKernelStartTime,
-  WMTCommandBufferPropertyKernelEndTime,
-  WMTCommandBufferPropertyGPUStartTime,
-  WMTCommandBufferPropertyGPUEndTime,
+/* ml927 (slot 133): a geometry-shader pipeline through the Metal Shader
+ * Converter's mesh emulation. The converter turns the vertex shader into an
+ * OBJECT function (named "<vertex_function>.dxil_irconverter_object_shader",
+ * function constant "tessellationEnabled" = false, with the synthesized
+ * stage-in function LINKED into the object stage) and the geometry shader into
+ * a MESH function (function constant "vertex_shader_output_size_fc" = the
+ * vertex shader's output size). `info` supplies the attachments exactly as for
+ * MTLDevice_newMeshRenderPipelineState; its function handles are ignored. */
+struct WMTGeometryEmulationInfo {
+  obj_handle_t stagein_library;
+  obj_handle_t vertex_library;
+  obj_handle_t geometry_library;
+  obj_handle_t fragment_library;
+  char vertex_function[64];
+  char geometry_function[64];
+  char fragment_function[64];
+  uint32_t gs_vertex_size_bytes;
+  uint32_t gs_max_input_primitives;
+  /* DXIL tessellation (was reserved[6]; same size and offsets): with
+   * `tessellation` set, the pipeline is built the way the converter runtime's
+   * IRRuntimeNewGeometryTessellationEmulationPipeline builds it. The object
+   * stage is the vertex shader's object function with tessellationEnabled, the
+   * hull library's irconverter_hull_shader and irconverter_tessellator linked
+   * into it; the mesh function is `geometry_function` (the converter's
+   * passthrough geometry shader for the tessellator output) from the domain
+   * library, with its irconverter_dxil_domain_shader linked in;
+   * gs_max_input_primitives is the domain shader's primitives per mesh
+   * threadgroup. */
+  obj_handle_t hull_library;
+  obj_handle_t domain_library;
+  float max_tessellation_factor;
+  uint32_t tessellation;
 };
-
-WINEMETAL_API uint64_t MTLCommandBuffer_property(obj_handle_t cmdbuf, enum WMTCommandBufferProperty prop);
-
-struct WMTTileRenderPipelineInfo {
-  enum WMTPixelFormat color_formats[8];
-  obj_handle_t tile_function;
-  uint32_t immutable_tile_buffers;
-  uint8_t raster_sample_count;
-  bool tgsize_matches_tile_size;
-  obj_handle_t binary_archive_for_serialization;
-  struct WMTConstMemoryPointer binary_archives_for_lookup;
-  uint8_t num_binary_archives_for_lookup;
-  bool fail_on_binary_archive_miss;
-  uint8_t padding[6];
-};
-
-WINEMETAL_API obj_handle_t MTLDevice_newTileRenderPipelineState(
-    obj_handle_t device, const struct WMTTileRenderPipelineInfo *info, obj_handle_t *err_out
-);
+WINEMETAL_API obj_handle_t
+MTLDevice_newGeometryEmulationPipelineState(obj_handle_t device, const struct WMTMeshRenderPipelineInfo *info,
+                                            const struct WMTGeometryEmulationInfo *ge, obj_handle_t *err_out);
 
 #endif

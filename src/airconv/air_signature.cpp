@@ -402,10 +402,10 @@ auto ArgumentBufferBuilder::Build(
     struct_metadata.integer(member_offset)
       ->integer(
         layout.getTypeSizeInBits(field_type) / 8
-      )            // CAVEATS: the bool is represented as i8 in argument
+      )            // CAVEATS: the bool is represented as i8 in arugment
                    // buffer (but i1 in function argument)
       ->integer(0) // TODO: array_size (0 for non-array, like
-                   // MTLArgumentDescriptor)
+                   // MTLArguementDescriptor)
       ->string(cast<MDString>(
                  cast<MDTuple>(indirect_argument_metadata)->operands().end()[-3]
       )
@@ -686,6 +686,14 @@ auto FunctionSignatureBuilder::CreateFunction(
             ->string("mtl_frontface");
           return msl_bool.get_llvm_type(context);
         },
+        [&](const InputPointCoord &) {
+          metadata_field.string("air.point_coord")
+            ->string("air.arg_type_name")
+            ->string("float2")
+            ->string("air.arg_name")
+            ->string("mtl_point_coord");
+          return msl_float2.get_llvm_type(context);
+        },
         [&](const InputSampleIndex &) {
           metadata_field.string("air.sample_id")
             ->string("air.arg_type_name")
@@ -937,6 +945,14 @@ auto FunctionSignatureBuilder::CreateFunction(
           return (llvm::Type *)ArrayType::get(
             Type::getFloatTy(context), clip_distance.count
           );
+        },
+        [&](const OutputPointSize) {
+          md.string("air.point_size")
+            ->string("air.arg_type_name")
+            ->string("float")
+            ->string("air.arg_name")
+            ->string("mtl_point_size");
+          return (llvm::Type *)Type::getFloatTy(context);
         },
         [&](const OutputRenderTargetArrayIndex) {
           md.string("air.render_target_array_index")

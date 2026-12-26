@@ -7,14 +7,15 @@ if wine_build_path != ''
   winemac_so = join_paths(wine_build_path, 'dlls/winemac.drv/winemac.so')
   ntdll_so = join_paths(wine_build_path, 'dlls/ntdll/ntdll.so')
 elif wine_install_path != ''
-  winemac_so = join_paths(wine_install_path, 'lib/wine', unix_install_dir, 'winemac.so')
-  ntdll_so = join_paths(wine_install_path, 'lib/wine', unix_install_dir, 'ntdll.so')
+  winemac_so = join_paths(wine_install_path, 'lib/wine/x86_64-unix/winemac.so')
+  ntdll_so = join_paths(wine_install_path, 'lib/wine/x86_64-unix/ntdll.so')
 else
   error('One of the options -Dwine_build_path or -Dwine_install_path is required')
 endif
 
 winemetal_unix_ld_args = [
-  '-Wl,-install_name,@rpath/winemetal.so',
+  '-install_name',
+  '@rpath/winemetal.so',
   winemac_so, ntdll_so,
   '-weak_framework', 'CoreFoundation', '-weak_framework', 'Metal',
   '-framework', 'MetalFX', '-weak_framework', 'Foundation',

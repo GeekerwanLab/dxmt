@@ -8,6 +8,7 @@
 #include "com/com_guid.hpp"
 #include "d3d11_view.hpp"
 #include "dxgi_resource.hpp"
+#include "dxmt_resource_binding.hpp"
 #include "log/log.hpp"
 #include "../d3d10/d3d10_buffer.hpp"
 #include "../d3d10/d3d10_texture.hpp"
@@ -129,34 +130,14 @@ struct D3D11ResourceCommon : ID3D11Resource {
   virtual HRESULT
   CreateSharedHandle(const SECURITY_ATTRIBUTES *Attributes, DWORD Access, const WCHAR *pName, HANDLE *pNTHandle) = 0;
 
+  virtual Rc<Buffer> buffer() = 0;
+  virtual BufferSlice bufferSlice() = 0;
+  virtual Rc<Texture> texture() = 0;
   virtual Rc<StagingResource> staging(UINT Subresource) = 0;
   virtual Rc<DynamicBuffer> dynamicBuffer(UINT *pBufferLength, UINT *pBindFlags) = 0;
   virtual Rc<DynamicLinearTexture> dynamicLinearTexture(UINT *pBytesPerRow, UINT *pBytesPerImage) = 0;
   virtual Rc<DynamicBuffer> dynamicTexture(UINT Subresource, UINT *pBytesPerRow, UINT *pBytesPerImage) = 0;
-
-  Rc<Buffer> buffer_{};
-  Rc<Texture> texture_{};
-  uint32_t bind_flags_{};
-
-  const Rc<Buffer> &buffer() const {
-    return buffer_;
-  }
-  const Rc<Texture> &texture() const {
-    return texture_;
-  }
-  uint32_t bindFlags() const {
-    return bind_flags_;
-  }
-  bool
-  hazardsFree() const {
-    return (bind_flags_ & (D3D11_BIND_STREAM_OUTPUT | D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_RENDER_TARGET |
-                           D3D11_BIND_DEPTH_STENCIL)) == 0;
-  }
 };
-
-inline D3D11ResourceCommon* GetResourceCommon(ID3D11Resource *pResource) {
-  return static_cast<D3D11ResourceCommon *>(pResource);
-}
 
 inline Rc<DynamicBuffer>
 GetDynamicBuffer(ID3D11Resource *pResource, UINT *pBufferLength, UINT *pBindFlags) {
@@ -183,14 +164,12 @@ GetTexture(ID3D11Resource *pResource) {
 template <typename tag, typename... Base>
 class TResourceBase : public MTLD3D11DeviceChild<D3D11ResourceCommon, Base...> {
 public:
-  TResourceBase(const tag::DESC1 &desc, MTLD3D11Device *device) :
-      MTLD3D11DeviceChild<D3D11ResourceCommon, Base...>(device),
-      desc(desc),
-      dxgi_resource(new MTLDXGIResource<TResourceBase<tag, Base...>>(this)),
-      d3d10(reinterpret_cast<tag::COM *>(this), device->GetImmediateContextPrivate()) {
-    // D3D11ResourceCommonß::bind_flags_
-    this->bind_flags_ = desc.BindFlags;
-  }
+  TResourceBase(const tag::DESC1 &desc, MTLD3D11Device *device)
+      : MTLD3D11DeviceChild<D3D11ResourceCommon, Base...>(
+            device),
+        desc(desc),
+        dxgi_resource(new MTLDXGIResource<TResourceBase<tag, Base...>>(this)),
+        d3d10(reinterpret_cast<tag::COM *>(this), device->GetImmediateContextPrivate()) {}
 
   template <std::size_t n> HRESULT ResolveBase(REFIID riid, void **ppvObject) {
     return E_NOINTERFACE;
@@ -382,12 +361,10 @@ public:
   TResourceViewBase(const tag::DESC1 *pDesc, tag::RESOURCE_IMPL *pResource,
                     MTLD3D11Device *device)
       : MTLD3D11DeviceChild<typename tag::COM_IMPL, Base...>(device),
-        d3d10(static_cast<typename tag::COM_IMPL *>(this)) {
+        d3d10(static_cast<typename tag::COM_IMPL *>(this)), resource(pResource) {
     if (pDesc) {
       desc = *pDesc;
     }
-    this->resource_ = pResource;
-    this->bind_flags_ = this->resource_->bind_flags_;
   }
 
   template <std::size_t n> HRESULT ResolveBase(REFIID riid, void **ppvObject) {
@@ -444,12 +421,20 @@ public:
   void STDMETHODCALLTYPE GetDesc1(tag::DESC1 *pDesc) /* override / final */ { *pDesc = desc; }
 
   void STDMETHODCALLTYPE GetResource(tag::RESOURCE **ppResource) final {
-    this->resource_->QueryInterface(IID_PPV_ARGS(ppResource));
+    resource->QueryInterface(IID_PPV_ARGS(ppResource));
   }
+
+  virtual ULONG64 GetUnderlyingResourceId() { return (ULONG64)resource.ptr(); };
+
+  virtual dxmt::ResourceSubset GetViewRange() { return ResourceSubset(desc); };
 
 protected:
   tag::DESC1 desc;
   tag::D3D10_IMPL d3d10;
+  /**
+  strong ref to resource
+  */
+  Com<typename tag::RESOURCE_IMPL> resource;
 };
 
 #pragma region Resource Factory
@@ -559,6 +544,45 @@ HRESULT ExtractEntireResourceViewDescription(const RESOURCE_DESC *pResourceDesc,
       if (pViewDescOut->Format == DXGI_FORMAT_UNKNOWN) {
         pViewDescOut->Format = pResourceDesc->Format;
       }
+      /* D3D11 semantics: an SRV created with MipLevels == (UINT)-1 ("all
+       * remaining mips") reports the RESOLVED count from GetDesc (Wine's
+       * normalize_srv_desc does the same). Keeping -1 here leaks into
+       * ID3D11ShaderResourceView::GetDesc and DS3 sizes a per-mip array with
+       * it (0xFFFFFFFF * 8 bytes -> NULL -> crash at DarkSoulsIII+0x176d65b).
+       * pResourceDesc->MipLevels is already resolved (0 -> full chain) at
+       * texture creation. */
+      if constexpr (std::is_same_v<VIEW_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC1>) {
+        const UINT total = pResourceDesc->MipLevels;
+        auto resolve = [total](UINT most, UINT &levels) {
+          if (levels == ~0u && most < total)
+            levels = total - most;
+        };
+        switch (pViewDescOut->ViewDimension) {
+        case D3D11_SRV_DIMENSION_TEXTURE1D:
+          resolve(pViewDescOut->Texture1D.MostDetailedMip, pViewDescOut->Texture1D.MipLevels);
+          break;
+        case D3D11_SRV_DIMENSION_TEXTURE1DARRAY:
+          resolve(pViewDescOut->Texture1DArray.MostDetailedMip, pViewDescOut->Texture1DArray.MipLevels);
+          break;
+        case D3D11_SRV_DIMENSION_TEXTURE2D:
+          resolve(pViewDescOut->Texture2D.MostDetailedMip, pViewDescOut->Texture2D.MipLevels);
+          break;
+        case D3D11_SRV_DIMENSION_TEXTURE2DARRAY:
+          resolve(pViewDescOut->Texture2DArray.MostDetailedMip, pViewDescOut->Texture2DArray.MipLevels);
+          break;
+        case D3D11_SRV_DIMENSION_TEXTURE3D:
+          resolve(pViewDescOut->Texture3D.MostDetailedMip, pViewDescOut->Texture3D.MipLevels);
+          break;
+        case D3D11_SRV_DIMENSION_TEXTURECUBE:
+          resolve(pViewDescOut->TextureCube.MostDetailedMip, pViewDescOut->TextureCube.MipLevels);
+          break;
+        case D3D11_SRV_DIMENSION_TEXTURECUBEARRAY:
+          resolve(pViewDescOut->TextureCubeArray.MostDetailedMip, pViewDescOut->TextureCubeArray.MipLevels);
+          break;
+        default:
+          break;
+        }
+      }
     }
     return S_OK;
   } else {
@@ -605,7 +629,7 @@ CalculateBufferViewOffsetAndSize(const D3D11_BUFFER_DESC &buffer_desc,
 };
 #pragma endregion
 
-constexpr UINT kD3D11OutputBindFlags =
+constexpr UINT kD3D11OuputBindFlags =
     D3D11_BIND_STREAM_OUTPUT | D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_RENDER_TARGET | D3D11_BIND_RENDER_TARGET;
 
 } // namespace dxmt

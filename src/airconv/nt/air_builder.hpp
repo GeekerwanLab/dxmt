@@ -103,20 +103,9 @@ enum class ThreadScope {
   Simdgroup = 4,
 };
 
-class AIRBuilderOptions {
-public:
-  bool sampleNaNToZero = false;
-  bool defuseFma = false;
-};
-
 class AIRBuilder {
 public:
-  AIRBuilder(IRBuilderBase &ir_builder, raw_ostream &debug) : builder(ir_builder), debug(debug), options() {}
-
-  AIRBuilder(const AIRBuilderOptions &options, IRBuilderBase &ir_builder, raw_ostream &debug) :
-      builder(ir_builder),
-      debug(debug),
-      options(options) {}
+  AIRBuilder(IRBuilderBase &ir_builder, raw_ostream &debug) : builder(ir_builder), debug(debug) {}
 
   /* Texture Operations */
 
@@ -256,7 +245,7 @@ public:
 
   /* Compute Shader */
 
-  CallInst *CreateBarrier(MemFlags Flags, bool SimdGroup = false);
+  CallInst *CreateBarrier(MemFlags Flags);
 
   CallInst *CreateAtomicFence(MemFlags Flags, ThreadScope Scope, bool Relaxed = false);
 
@@ -335,11 +324,10 @@ public:
 
   Value *CreateFPUnOp(FPUnOp Op, Value *Operand, bool FastVariant = true);
 
-  Value *CreateIsNaN(Value *Operand);
-
   enum FPBinOp {
     fmax,
     fmin,
+    pow,
   };
 
   Value *CreateFPBinOp(FPBinOp Op, Value *LHS, Value *RHS, bool FastVariant = true);
@@ -532,16 +520,10 @@ public:
     return nullptr;
   };
 
-  Value *
-  getNaNToZero(Value *Operand) {
-    return builder.CreateSelect(CreateIsNaN(Operand), Constant::getNullValue(Operand->getType()), Operand);
-  };
-
   std::string getTypeOverloadSuffix(Type *Ty, Signedness Sign = Signedness::DontCare);
 
 protected:
   raw_ostream &debug;
-  AIRBuilderOptions options;
 
   Value *
   GetOffset(const Texture &Texture, const int32_t ImmOffset[3]) {

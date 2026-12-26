@@ -7,6 +7,9 @@ since it is for internal use only
 (and I don't want to deal with several thousands line of code)
 */
 #include "Metal.hpp"
+#include "config/config.hpp"   /* ml869 */
+#include <deque>   /* ml1256 */
+#include <string>
 #include "d3d11_annotation.hpp"
 #include "d3d11_context.hpp"
 #include "d3d11_device_child.hpp"
@@ -14,6 +17,7 @@ since it is for internal use only
 #include "d3d11_interfaces.hpp"
 #include "d3d11_private.h"
 #include "d3d11_context_state.hpp"
+#include "dxmt_resource_initializer.hpp"   /* ml743: shared BC decoder */
 #include "d3d11_device.hpp"
 #include "d3d11_pipeline.hpp"
 #include "d3d11_query.hpp"
@@ -28,7 +32,42 @@ since it is for internal use only
 #include "util_math.hpp"
 #include "util_win32_compat.h"
 
+/* ml653: BC runtime-operation census. Defined in d3d11_device.cpp.
+ * Answers the one question ml652 could not: DEFAULT textures MAY take
+ * UpdateSubresource/copies after creation, and without these counters
+ * "all DEFAULT with initial data" cannot be narrowed to "written only once". */
+extern "C" void BCCensusRecordOp(unsigned int fmt, int op);
+namespace {
+inline unsigned int BCCensusFormatOf(ID3D11Resource *r) {
+  if (!r) return 0;
+  D3D11_RESOURCE_DIMENSION dim;
+  r->GetType(&dim);
+  if (dim != D3D11_RESOURCE_DIMENSION_TEXTURE2D) return 0;   /* cheap reject: buffers/Map are hot */
+  D3D11_TEXTURE2D_DESC d {};
+  static_cast<ID3D11Texture2D *>(r)->GetDesc(&d);
+  return (unsigned int)d.Format;
+}
+} // namespace
+
+
 namespace dxmt {
+
+/* ml869: with d3d11.noMeshShaders=1 a geometry-shader or tessellated draw is
+ * dropped before anything is encoded. ml754 skipped the mesh BINDINGS and
+ * ml867 the mesh PIPELINE COMPILE, but the mesh draw record itself still went
+ * out with an ordinary pipeline bound, and Metal's driver dereferenced the
+ * mesh pipeline it never had (host SIGSEGV in drawMeshThreadgroups). Reported
+ * once; real devices keep the default and are untouched. */
+static inline bool dxmt_no_mesh_draws() {
+  static const int no_mesh = Config::getInstance().getOption<int>("d3d11.noMeshShaders", 0);
+  if (!no_mesh) return false;
+  static std::atomic<uint32_t> dropped{0};
+  uint32_t n = dropped.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (n == 1 || (n & 0x3FF) == 0)
+    ERR("[mesh-skip] ml869 dropped ", n, " geometry/tessellation draw(s) (d3d11.noMeshShaders=1)");
+  return true;
+}
+
 
 template<typename Object> Rc<Object> forward_rc(Rc<Object>& obj);
 
@@ -273,18 +312,18 @@ public:
     case D3D11_RESOURCE_DIMENSION_UNKNOWN:
       break;
     case D3D11_RESOURCE_DIMENSION_BUFFER:
-      static_cast<ID3D11Buffer *>(pResource)->GetDesc(&BufferDesc);
+      reinterpret_cast<ID3D11Buffer *>(pResource)->GetDesc(&BufferDesc);
       break;
     case D3D11_RESOURCE_DIMENSION_TEXTURE1D:
-      static_cast<ID3D11Texture1D *>(pResource)->GetDesc(&Texture1DDesc);
+      reinterpret_cast<ID3D11Texture1D *>(pResource)->GetDesc(&Texture1DDesc);
       MTLQueryDXGIFormat(pDevice->GetMTLDevice(), Texture1DDesc.Format, FormatDescription);
       break;
     case D3D11_RESOURCE_DIMENSION_TEXTURE2D:
-      static_cast<ID3D11Texture2D1 *>(pResource)->GetDesc1(&Texture2DDesc);
+      reinterpret_cast<ID3D11Texture2D1 *>(pResource)->GetDesc1(&Texture2DDesc);
       MTLQueryDXGIFormat(pDevice->GetMTLDevice(), Texture2DDesc.Format, FormatDescription);
       break;
     case D3D11_RESOURCE_DIMENSION_TEXTURE3D:
-      static_cast<ID3D11Texture3D1 *>(pResource)->GetDesc1(&Texture3DDesc);
+      reinterpret_cast<ID3D11Texture3D1 *>(pResource)->GetDesc1(&Texture3DDesc);
       MTLQueryDXGIFormat(pDevice->GetMTLDevice(), Texture3DDesc.Format, FormatDescription);
       break;
     }
@@ -531,7 +570,7 @@ public:
       DstBox = {0, 0, 0, Dst.Width, Dst.Height, Dst.Depth};
     }
 
-    // Discard, if box does't overlap with the texture at all
+    // Discard, if box does't overlap with the texure at all
     if (DstBox.left >= Dst.Width)
       return;
     if (DstBox.top >= Dst.Height)
@@ -559,6 +598,194 @@ public:
 
     Invalid = false;
   }
+};
+
+/* ml744: aggregate outcome of the streamed BC decode. Per-call logging only ever
+ * showed the first handful of tiny mips, which cannot answer "did the texture I
+ * am looking at decode?" -- counts by format plus a failure tally can. */
+inline std::atomic<uint32_t> g_bc_stream_ok[16];
+inline std::atomic<uint32_t> g_bc_stream_fail{0};
+/* ml745: clamp accounting. `xlated` are uploads retargeted to a surviving mip;
+ * `dropped` are uploads to a level the clamp removed. Both being zero while the
+ * clamp is enabled means no clamped texture was ever streamed to. */
+inline std::atomic<uint32_t> g_bc_clamp_xlated{0};
+inline std::atomic<uint32_t> g_bc_clamp_dropped{0};
+/* ml746: COPY-PATH clamp accounting. CopySubresourceRegion never translated mip
+ * indices, so every copy touching a clamped texture landed on the wrong level --
+ * invisible in the menu (0 copies) and severe in gameplay (1,860). Classified by
+ * resource path because the failure modes differ: tex->tex needs only the index
+ * shift, whereas a BC *staging* source carries block bytes that would be written
+ * into a physically-RGBA8 texture (the ml743 defect, in the copy path). */
+inline std::atomic<uint32_t> g_cp_xlated{0};      /* index shifted, executed   */
+inline std::atomic<uint32_t> g_cp_dropped{0};     /* logical mip below a bias  */
+inline std::atomic<uint32_t> g_cp_lost{0};        /* ml1247: src clamped away, dst level left empty */
+inline std::atomic<uint32_t> g_cp_refilled{0};    /* ml1252: lost levels rebuilt from the level above */
+inline std::atomic<uint32_t> g_cp_tex_tex{0};
+inline std::atomic<uint32_t> g_cp_stg_tex{0};
+inline std::atomic<uint32_t> g_cp_tex_stg{0};
+inline std::atomic<uint32_t> g_cp_stg_stg{0};
+inline std::atomic<uint32_t> g_cp_bc_stg_unsupported{0};
+inline std::atomic<uint32_t> g_cp_bc_stg_decoded{0};   /* ml747 */
+inline std::atomic<uint32_t> g_cp_bc_stg_fail{0};      /* ml747 */
+
+inline void BCStreamReport() {
+  static std::atomic<uint32_t> tick{0};
+  if ((tick.fetch_add(1, std::memory_order_relaxed) & 0x3FF) != 0)
+    return;
+  static const char *const kName[16] = {"?","BC1","BC2","BC3","BC4u","BC5u","?","BC7",
+                                        "?","?","?","?","?","?","BC4s","BC5s"};
+  uint32_t total = 0;
+  for (int i = 0; i < 16; i++) total += g_bc_stream_ok[i].load(std::memory_order_relaxed);
+  ERR("[bc-stream] ml744 decoded total=", total,
+      " BC1=", g_bc_stream_ok[1].load(), " BC2=", g_bc_stream_ok[2].load(),
+      " BC3=", g_bc_stream_ok[3].load(), " BC4u=", g_bc_stream_ok[4].load(),
+      " BC5u=", g_bc_stream_ok[5].load(), " BC7=", g_bc_stream_ok[7].load(),
+      " | ALLOC-FAIL=", g_bc_stream_fail.load(),
+      " | ml745 clamp xlated=", g_bc_clamp_xlated.load(),
+      " dropped=", g_bc_clamp_dropped.load(),
+      " | ml746 copy xlated=", g_cp_xlated.load(), " dropped=", g_cp_dropped.load(), " (lost=", g_cp_lost.load(), " refilled=", g_cp_refilled.load(), ")",
+      " paths tex<-tex=", g_cp_tex_tex.load(), " tex<-stg=", g_cp_stg_tex.load(),
+      " stg<-tex=", g_cp_tex_stg.load(), " stg<-stg=", g_cp_stg_stg.load(),
+      " BCstg-unsup=", g_cp_bc_stg_unsupported.load(),
+      " | ml747 BCstg decoded=", g_cp_bc_stg_decoded.load(),
+      " fail=", g_cp_bc_stg_fail.load());
+}
+
+/* ml1252: 2x2 box filter of a decoded (physical-format) image */
+inline void
+RefillBoxHalf(const uint8_t *cur, uint32_t cw, uint32_t ch, uint8_t *next, uint32_t nw, uint32_t nh, uint32_t tsz,
+              bool is_signed) {
+  for (uint32_t y = 0; y < nh; y++) {
+    const uint32_t y0 = std::min(ch - 1, y * 2), y1 = std::min(ch - 1, y * 2 + 1);
+    for (uint32_t x = 0; x < nw; x++) {
+      const uint32_t x0 = std::min(cw - 1, x * 2), x1 = std::min(cw - 1, x * 2 + 1);
+      for (uint32_t c = 0; c < tsz; c++) {
+        const uint8_t a = cur[((size_t)y0 * cw + x0) * tsz + c], b = cur[((size_t)y0 * cw + x1) * tsz + c],
+                      d = cur[((size_t)y1 * cw + x0) * tsz + c], e = cur[((size_t)y1 * cw + x1) * tsz + c];
+        next[((size_t)y * nw + x) * tsz + c] =
+            is_signed ? (uint8_t)(int8_t)(((int)(int8_t)a + (int8_t)b + (int8_t)d + (int8_t)e) / 4)
+                      : (uint8_t)(((unsigned)a + b + d + e + 2) / 4);
+      }
+    }
+  }
+}
+
+/* ml1256: LOST-LEVEL REFILL OFF THE GAME THREAD.
+ *
+ * ml1253 decoded the dropped top level and box-filtered it into the lost
+ * physical top inside UpdateSubresource. On the iPad that cost the game thread
+ * 5-21 ms per frame while streaming, and the FPS dips followed it window by
+ * window with the GPU only 30-50% busy (log 20). Now the immediate context
+ * copies the BC blocks and queues them; two low-priority workers decode
+ * straight to half resolution (bc_decode_image_half) and cascade into any
+ * further lost levels; the game thread uploads the result at the next
+ * UpdateSubresource or Present. Until then the level stays lost and sampling
+ * steps past it -- one mip blurrier for a frame or two, never black. A level
+ * the game wrote in the meantime (levelGen moved) or that is no longer lost is
+ * left alone. d3d11.asyncRefill=0 restores the synchronous path. */
+struct RefillJob {
+  Rc<Texture> tex;
+  uint32_t slice = 0, width = 0, height = 0; /* the dropped level */
+  int kind = 0;
+  std::vector<uint8_t> blocks;               /* its BC block rows, tightly packed */
+  uint32_t lost = 0;                         /* lost run of physical levels from 0 */
+  uint32_t gen[16] = {};
+  size_t bytes = 0;                          /* budget charge */
+  std::vector<std::vector<uint8_t>> levels;  /* result: physical 0, 1, ... */
+};
+
+inline std::atomic<uint32_t> g_refill_done{0}; /* finished jobs waiting for DrainRefills */
+
+class RefillWorker {
+public:
+  static RefillWorker &
+  get() {
+    static RefillWorker *w = new RefillWorker(); /* never destroyed: its threads live as long as the process */
+    return *w;
+  }
+
+  bool
+  submit(RefillJob &&job) {
+    std::lock_guard<dxmt::mutex> lock(m_);
+    if (pending_bytes_ + job.bytes > kBudget)
+      return false;
+    pending_bytes_ += job.bytes;
+    todo_.push_back(std::move(job));
+    cv_.notify_one();
+    return true;
+  }
+
+  void
+  drain(std::vector<RefillJob> &out) {
+    std::lock_guard<dxmt::mutex> lock(m_);
+    while (!done_.empty()) {
+      pending_bytes_ -= done_.front().bytes;
+      out.push_back(std::move(done_.front()));
+      done_.pop_front();
+    }
+    g_refill_done.store(0, std::memory_order_relaxed);
+  }
+
+private:
+  static constexpr size_t kBudget = size_t(192) << 20;
+
+  RefillWorker() {
+    for (unsigned i = 0; i < 2; i++) {
+      dxmt::thread t([this]() { run(); });
+      t.set_priority(ThreadPriority::Lowest);
+      t.detach();
+    }
+  }
+
+  void
+  run() {
+    for (;;) {
+      RefillJob job;
+      {
+        std::unique_lock<dxmt::mutex> lock(m_);
+        cv_.wait(lock, [this] { return !todo_.empty(); });
+        job = std::move(todo_.front());
+        todo_.pop_front();
+      }
+      {
+        PerfTimer _t{g_perf.refill_worker_ns};
+        compute(job);
+      }
+      std::lock_guard<dxmt::mutex> lock(m_);
+      done_.push_back(std::move(job)); /* the Texture reference is released on the game thread */
+      g_refill_done.store(1, std::memory_order_relaxed);
+    }
+  }
+
+  static void
+  compute(RefillJob &j) {
+    const uint32_t tsz = bc_decode_texel_size(j.kind);
+    const bool is_signed = j.kind == 14 || j.kind == 15;
+    const size_t pitch = (size_t)((j.width + 3) / 4) * ((j.kind == 1 || j.kind == 4 || j.kind == 14) ? 8 : 16);
+    uint32_t w = std::max(1u, j.width >> 1), h = std::max(1u, j.height >> 1);
+    std::vector<uint8_t> top((size_t)w * h * tsz);
+    if ((j.width & 3) == 0 && (j.height & 3) == 0) {
+      bc_decode_image_half(j.blocks.data(), pitch, top.data(), j.width, j.height, j.kind);
+    } else {
+      std::vector<uint8_t> full((size_t)j.width * j.height * tsz);
+      bc_decode_image(j.blocks.data(), pitch, full.data(), j.width, j.height, j.kind);
+      RefillBoxHalf(full.data(), j.width, j.height, top.data(), w, h, tsz, is_signed);
+    }
+    j.levels.push_back(std::move(top));
+    for (uint32_t l = 1; l < 16 && ((j.lost >> l) & 1u); l++) {
+      const uint32_t nw = std::max(1u, w >> 1), nh = std::max(1u, h >> 1);
+      std::vector<uint8_t> next((size_t)nw * nh * tsz);
+      RefillBoxHalf(j.levels.back().data(), w, h, next.data(), nw, nh, tsz, is_signed);
+      j.levels.push_back(std::move(next));
+      w = nw;
+      h = nh;
+    }
+  }
+
+  dxmt::mutex m_;
+  dxmt::condition_variable cv_;
+  std::deque<RefillJob> todo_, done_;
+  size_t pending_bytes_ = 0;
 };
 
 struct DXMT_DRAW_ARGUMENTS {
@@ -673,14 +900,14 @@ public:
             is_raw = desc.Buffer.Flags & D3D11_BUFFER_UAV_FLAG_RAW,
             format = desc.Format](ArgumentEncodingContext &enc) {
         if (is_raw) {
-          auto [buffer_alloc, offset] = enc.access(buffer, slice.byteOffset, slice.byteLength, ResourceAccess::Write);
+          auto [buffer_alloc, offset] = enc.access(buffer, slice.byteOffset, slice.byteLength, DXMT_ENCODER_RESOURCE_ACESS_WRITE);
           enc.emulated_cmd.ClearBufferUint(buffer_alloc->buffer(), slice.byteOffset + offset, slice.byteLength >> 2, value);
         } else {
           if (format == DXGI_FORMAT_UNKNOWN) {
-            auto [buffer_alloc, offset] = enc.access(buffer, slice.byteOffset, slice.byteLength, ResourceAccess::Write);
+            auto [buffer_alloc, offset] = enc.access(buffer, slice.byteOffset, slice.byteLength, DXMT_ENCODER_RESOURCE_ACESS_WRITE);
             enc.emulated_cmd.ClearBufferUint(buffer_alloc->buffer(), slice.byteOffset + offset, slice.byteLength >> 2, value);
           } else {
-            auto [view, element_offset] = enc.access(buffer, viewId, ResourceAccess::Write);
+            auto [view, element_offset] = enc.access(buffer, viewId, DXMT_ENCODER_RESOURCE_ACESS_WRITE);
             enc.emulated_cmd.ClearTextureBufferUint(view.texture, slice.firstElement + element_offset, slice.elementCount, value);
           }
         }
@@ -702,7 +929,7 @@ public:
           return;
         }
         auto viewChecked = texture->checkViewUseFormat(viewId, uint_format);
-        WMT::Texture texture_handle = enc.access(texture, viewChecked, ResourceAccess::Write).texture;
+        WMT::Texture texture_handle = enc.access(texture, viewChecked, DXMT_ENCODER_RESOURCE_ACESS_WRITE).texture;
         switch (dimension) {
         default:
           break;
@@ -743,14 +970,14 @@ public:
             is_raw = desc.Buffer.Flags & D3D11_BUFFER_UAV_FLAG_RAW,
             format = desc.Format](ArgumentEncodingContext &enc) {
         if (is_raw) {
-          auto [buffer_alloc, offset] = enc.access(buffer, slice.byteOffset, slice.byteLength, ResourceAccess::Write);
+          auto [buffer_alloc, offset] = enc.access(buffer, slice.byteOffset, slice.byteLength, DXMT_ENCODER_RESOURCE_ACESS_WRITE);
           enc.emulated_cmd.ClearBufferFloat(buffer_alloc->buffer(), slice.byteOffset + offset, slice.byteLength >> 2, value);
         } else {
           if (format == DXGI_FORMAT_UNKNOWN) {
-            auto [buffer_alloc, offset] = enc.access(buffer, slice.byteOffset, slice.byteLength, ResourceAccess::Write);
+            auto [buffer_alloc, offset] = enc.access(buffer, slice.byteOffset, slice.byteLength, DXMT_ENCODER_RESOURCE_ACESS_WRITE);
             enc.emulated_cmd.ClearBufferFloat(buffer_alloc->buffer(), slice.byteOffset + offset, slice.byteLength >> 2, value);
           } else {
-            auto [view, element_offset] = enc.access(buffer, viewId, ResourceAccess::Write);
+            auto [view, element_offset] = enc.access(buffer, viewId, DXMT_ENCODER_RESOURCE_ACESS_WRITE);
             enc.emulated_cmd.ClearTextureBufferFloat(view.texture, slice.firstElement + element_offset, slice.elementCount, value);
           }
         }
@@ -758,7 +985,7 @@ public:
     else
       EmitOP([=, texture = pUAV->texture(), viewId = pUAV->viewId(), dimension = desc.ViewDimension,
             value = std::array<float, 4>({Values[0], Values[1], Values[2], Values[3]})](ArgumentEncodingContext &enc) {
-        WMT::Texture texture_handle = enc.access(texture, viewId, ResourceAccess::Write).texture;
+        WMT::Texture texture_handle = enc.access(texture, viewId, DXMT_ENCODER_RESOURCE_ACESS_WRITE).texture;
         switch (dimension) {
         default:
           break;
@@ -937,7 +1164,7 @@ public:
         if (tex->pixelFormat(viewId) == WMTPixelFormatA8Unorm) {
           fixedViewId = tex->checkViewUseFormat(viewId, WMTPixelFormatR8Unorm);
         }
-        WMT::Texture texture = enc.access(tex, fixedViewId, ResourceAccess::ReadWrite).texture;
+        WMT::Texture texture = enc.access(tex, fixedViewId, DXMT_ENCODER_RESOURCE_ACESS_READWRITE).texture;
         if (texture.mipmapLevelCount() > 1) {
           auto &cmd = enc.encodeBlitCommand<wmtcmd_blit_generate_mipmaps>();
           cmd.type = WMTBlitCommandGenerateMipmaps;
@@ -1015,10 +1242,8 @@ public:
   void
   STDMETHODCALLTYPE
   CopyResource(ID3D11Resource *pDstResource, ID3D11Resource *pSrcResource) override {
+    BCCensusRecordOp(BCCensusFormatOf(pDstResource), 1);  /* ml653 */
     std::lock_guard<mutex_t> lock(mutex);
-
-    if (!pDstResource || !pSrcResource || (pDstResource == pSrcResource))
-      return;
 
     BlitObject Dst(device, pDstResource);
     BlitObject Src(device, pSrcResource);
@@ -1074,6 +1299,7 @@ public:
       ID3D11Resource *pDstResource, UINT DstSubresource, UINT DstX, UINT DstY, UINT DstZ, ID3D11Resource *pSrcResource,
       UINT SrcSubresource, const D3D11_BOX *pSrcBox, UINT CopyFlags
   ) override {
+    BCCensusRecordOp(BCCensusFormatOf(pDstResource), 2);  /* ml653 */
     std::lock_guard<mutex_t> lock(mutex);
 
     if (!pDstResource)
@@ -1108,12 +1334,12 @@ public:
       override {
     std::lock_guard<mutex_t> lock(mutex);
 
-    if (auto dst_bind = GetResourceCommon(pDstBuffer)) {
+    if (auto dst_bind = reinterpret_cast<D3D11ResourceCommon *>(pDstBuffer)) {
       if (auto uav = static_cast<D3D11UnorderedAccessView *>(pSrcView)) {
         SwitchToBlitEncoder(CommandBufferState::BlitEncoderActive);
         EmitOP([=, dst = dst_bind->buffer(), counter = uav->counter()](ArgumentEncodingContext &enc) {
-          auto [dst_buffer, dst_offset] = enc.access(dst, DstAlignedByteOffset, 4, ResourceAccess::Write);
-          auto [counter_buffer, counter_offset] = enc.access(counter, 0, 4, ResourceAccess::Read);
+          auto [dst_buffer, dst_offset] = enc.access(dst, DstAlignedByteOffset, 4, DXMT_ENCODER_RESOURCE_ACESS_WRITE);
+          auto [counter_buffer, counter_offset] = enc.access(counter, 0, 4, DXMT_ENCODER_RESOURCE_ACESS_READ);
           auto &cmd = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
           cmd.type = WMTBlitCommandCopyFromBufferToBuffer;
           cmd.copy_length = 4;
@@ -1141,6 +1367,8 @@ public:
       ID3D11Resource *pDstResource, UINT DstSubresource, const D3D11_BOX *pDstBox, const void *pSrcData,
       UINT SrcRowPitch, UINT SrcDepthPitch, UINT CopyFlags
   ) override {
+    BCCensusRecordOp(BCCensusFormatOf(pDstResource), 0);  /* ml653 */
+    BCStreamReport();  /* ml744 */
     std::lock_guard<mutex_t> lock(mutex);
 
     if (!pDstResource)
@@ -1179,18 +1407,18 @@ public:
           return;
         }
       }
-      if (auto staging = GetStagingResource(pDstResource, DstSubresource); unlikely(staging)) {
-        // Per MSDN: The CPU copies data from memory to a subresource created in non-mappable memory.
-        // Also MSDN: A resource cannot be used as a destination if: the resource is created with immutable or
-        // dynamic usage.
-        // So it's legal?
-        UNIMPLEMENTED("update buffer: staging");
-      } else if (auto bindable = GetResourceCommon(pDstResource)) {
+      if (auto bindable = reinterpret_cast<D3D11ResourceCommon *>(pDstResource)) {
+        // if (auto _ = UseImmediate(bindable.ptr())) {
+        //   auto buffer = _.buffer();
+        //   memcpy(((char *)buffer->contents()) + copy_offset, pSrcData, copy_len);
+        //   buffer->didModifyRange(NS::Range::Make(copy_offset, copy_len));
+        //   return;
+        // }
         auto [staging_buffer, offset] = AllocateStagingBuffer(copy_len, 16);
         staging_buffer.updateContents(offset, pSrcData, copy_len);
         SwitchToBlitEncoder(CommandBufferState::UpdateBlitEncoderActive);
         EmitOP([staging_buffer, offset, dst = bindable->buffer(), copy_offset, copy_len](ArgumentEncodingContext &enc) {
-          auto [dst_buffer, dst_offset] = enc.access(dst, copy_offset, copy_len, ResourceAccess::Write);
+          auto [dst_buffer, dst_offset] = enc.access(dst, copy_offset, copy_len, DXMT_ENCODER_RESOURCE_ACESS_WRITE);
           auto &cmd = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
           cmd.type = WMTBlitCommandCopyFromBufferToBuffer;
           cmd.copy_length = copy_len;
@@ -1200,7 +1428,7 @@ public:
           cmd.dst_offset = copy_offset + dst_offset;
         });
       } else {
-        UNREACHABLE
+        UNIMPLEMENTED("UpdateSubresource1: TODO: staging?");
       }
       return;
     }
@@ -1255,7 +1483,6 @@ public:
     }
     EmitOP([Primitive, StartVertexLocation, VertexCount](ArgumentEncodingContext& enc) {
       enc.bumpVisibilityResultOffset();
-      enc.resolveRenderPassBarrier();
       auto &cmd = enc.encodeRenderCommand<wmtcmd_render_draw>();
       cmd.type = WMTRenderCommandDraw;
       cmd.primitive_type = Primitive;
@@ -1266,6 +1493,35 @@ public:
     });
   }
 
+#if defined(__i386__)  /* madeira-bcd: 32-bit (i386) builds only, as the fork shipped it */
+
+  /* madeira-bcd: short constant buffers -- [idx-align] census: 16-bit index
+   * buffer offsets that are not a multiple of 4 (log only). */
+  static void
+  madeira_idx_align_census(WMTIndexType type, uint64_t offset) {
+    if (type != WMTIndexTypeUInt16 || !(offset & 3))
+      return;
+    static unsigned n;
+    if (++n <= 8 || (n & 0xfff) == 0)
+      WARN("[idx-align] madeira-bcd #", n, " 16-bit index buffer offset ", offset, " is not a multiple of 4");
+  }
+
+  /* madeira-bcd: realigned 16-bit indices -- reserve argument-buffer room for a
+   * 16-bit draw whose index offset is not 4-byte aligned; 0 = not needed. */
+  uint64_t
+  madeira_idx_realign_reserve(WMTIndexType type, uint64_t offset, uint32_t count) {
+    static int enabled = -1;
+    if (enabled < 0) {
+      const char *e = getenv("MADEIRA_IDX_REALIGN");
+      enabled = !(e && e[0] == '0');
+      WARN("[idx-align] madeira-bcd realign ", enabled ? "on" : "off (MADEIRA_IDX_REALIGN=0)");
+    }
+    if (!enabled || type != WMTIndexTypeUInt16 || !(offset & 3) || !count)
+      return 0;
+    return PreAllocateArgumentBuffer(uint64_t(count) * 2, 16) + 1;
+  }
+
+#endif
   void
   STDMETHODCALLTYPE
   DrawIndexed(UINT IndexCount, UINT StartIndexLocation, INT BaseVertexLocation) override {
@@ -1291,10 +1547,16 @@ public:
     auto IndexBufferOffset =
         state_.InputAssembler.IndexBufferOffset +
         StartIndexLocation * (state_.InputAssembler.IndexBufferFormat == DXGI_FORMAT_R32_UINT ? 4 : 2);
+#if defined(__i386__)  /* madeira-bcd: 32-bit (i386) builds only, as the fork shipped it */
+    madeira_idx_align_census(IndexType, IndexBufferOffset);
+    uint64_t RealignOffset = madeira_idx_realign_reserve(IndexType, IndexBufferOffset, IndexCount);
+    EmitOP([IndexType, IndexBufferOffset, Primitive, IndexCount, BaseVertexLocation,
+            RealignOffset](ArgumentEncodingContext &enc) {
+#else
     EmitOP([IndexType, IndexBufferOffset, Primitive, IndexCount, BaseVertexLocation](ArgumentEncodingContext &enc) {
+#endif
       enc.bumpVisibilityResultOffset();
       auto [index_buffer, index_sub_offset] = enc.currentIndexBuffer();
-      enc.resolveRenderPassBarrier();
       auto &cmd = enc.encodeRenderCommand<wmtcmd_render_draw_indexed>();
       cmd.type = WMTRenderCommandDrawIndexed;
       cmd.primitive_type = Primitive;
@@ -1302,6 +1564,16 @@ public:
       cmd.index_type = IndexType;
       cmd.index_buffer = index_buffer;
       cmd.index_buffer_offset = IndexBufferOffset + index_sub_offset;
+#if defined(__i386__)  /* madeira-bcd: 32-bit (i386) builds only, as the fork shipped it */
+      if (RealignOffset) {
+        WMT::Buffer b = index_buffer;
+        uint64_t o = IndexBufferOffset + index_sub_offset;
+        if (enc.realignIndexRange(b, o, RealignOffset - 1, uint64_t(IndexCount) * 2)) {
+          cmd.index_buffer = b;
+          cmd.index_buffer_offset = o;
+        }
+      }
+#endif
       cmd.base_vertex = BaseVertexLocation;
       cmd.base_instance = 0;
       cmd.instance_count = 1;
@@ -1332,7 +1604,6 @@ public:
     EmitOP([Primitive, StartVertexLocation, VertexCountPerInstance, InstanceCount,
           StartInstanceLocation](ArgumentEncodingContext &enc) {
       enc.bumpVisibilityResultOffset();
-      enc.resolveRenderPassBarrier();
       auto &cmd = enc.encodeRenderCommand<wmtcmd_render_draw>();
       cmd.type = WMTRenderCommandDraw;
       cmd.primitive_type = Primitive;
@@ -1376,11 +1647,17 @@ public:
     auto IndexBufferOffset =
         state_.InputAssembler.IndexBufferOffset +
         StartIndexLocation * (state_.InputAssembler.IndexBufferFormat == DXGI_FORMAT_R32_UINT ? 4 : 2);
+#if defined(__i386__)  /* madeira-bcd: 32-bit (i386) builds only, as the fork shipped it */
+    madeira_idx_align_census(IndexType, IndexBufferOffset);
+    uint64_t RealignOffset = madeira_idx_realign_reserve(IndexType, IndexBufferOffset, IndexCountPerInstance);
+    EmitOP([IndexType, IndexBufferOffset, Primitive, InstanceCount, BaseVertexLocation, StartInstanceLocation,
+          IndexCountPerInstance, RealignOffset](ArgumentEncodingContext &enc) {
+#else
     EmitOP([IndexType, IndexBufferOffset, Primitive, InstanceCount, BaseVertexLocation, StartInstanceLocation,
           IndexCountPerInstance](ArgumentEncodingContext &enc) {
+#endif
       enc.bumpVisibilityResultOffset();
       auto [index_buffer, index_sub_offset] = enc.currentIndexBuffer();
-      enc.resolveRenderPassBarrier();
       auto &cmd = enc.encodeRenderCommand<wmtcmd_render_draw_indexed>();
       cmd.type = WMTRenderCommandDrawIndexed;
       cmd.primitive_type = Primitive;
@@ -1388,6 +1665,16 @@ public:
       cmd.index_type = IndexType;
       cmd.index_buffer = index_buffer;
       cmd.index_buffer_offset = IndexBufferOffset + index_sub_offset;
+#if defined(__i386__)  /* madeira-bcd: 32-bit (i386) builds only, as the fork shipped it */
+      if (RealignOffset) {
+        WMT::Buffer b = index_buffer;
+        uint64_t o = IndexBufferOffset + index_sub_offset;
+        if (enc.realignIndexRange(b, o, RealignOffset - 1, uint64_t(IndexCountPerInstance) * 2)) {
+          cmd.index_buffer = b;
+          cmd.index_buffer_offset = o;
+        }
+      }
+#endif
       cmd.base_vertex = BaseVertexLocation;
       cmd.base_instance = StartInstanceLocation;
       cmd.instance_count = InstanceCount;
@@ -1402,11 +1689,11 @@ public:
     auto draw_arguments_offset = PreAllocateArgumentBuffer(sizeof(DXMT_DRAW_ARGUMENTS), 32);
     auto max_object_threadgroups = max_object_threadgroups_;
     EmitOP([=](ArgumentEncodingContext &enc) {
-      DXMT_DRAW_ARGUMENTS *draw_argument = enc.getMappedArgumentBuffer<DXMT_DRAW_ARGUMENTS>(draw_arguments_offset);
-      draw_argument->StartVertex = StartVertexLocation;
-      draw_argument->VertexCount = VertexCountPerInstance;
-      draw_argument->InstanceCount = InstanceCount;
-      draw_argument->StartInstance = StartInstanceLocation;
+      DXMT_DRAW_ARGUMENTS *draw_arugment = enc.getMappedArgumentBuffer<DXMT_DRAW_ARGUMENTS>(draw_arguments_offset);
+      draw_arugment->StartVertex = StartVertexLocation;
+      draw_arugment->VertexCount = VertexCountPerInstance;
+      draw_arugment->InstanceCount = InstanceCount;
+      draw_arugment->StartInstance = StartInstanceLocation;
 
       auto PatchCountPerInstance = VertexCountPerInstance / NumControlPoint;
       auto PatchPerGroup = 32 / enc.tess_threads_per_patch;
@@ -1422,7 +1709,6 @@ public:
       }
 
       enc.bumpVisibilityResultOffset();
-      enc.resolveRenderPassBarrier();
       auto &cmd = enc.encodeRenderCommand<wmtcmd_render_dxmt_tessellation_mesh_draw>();
       cmd.type = WMTRenderCommandDXMTTessellationMeshDraw;
       cmd.draw_arguments_offset = enc.getFinalArgumentBufferOffset(draw_arguments_offset);
@@ -1442,12 +1728,12 @@ public:
     auto draw_arguments_offset = PreAllocateArgumentBuffer(sizeof(DXMT_DRAW_INDEXED_ARGUMENTS), 32);
     auto max_object_threadgroups = max_object_threadgroups_;
     EmitOP([=](ArgumentEncodingContext &enc) {
-      DXMT_DRAW_INDEXED_ARGUMENTS *draw_argument = enc.getMappedArgumentBuffer<DXMT_DRAW_INDEXED_ARGUMENTS>(draw_arguments_offset);
-      draw_argument->BaseVertex = BaseVertexLocation;
-      draw_argument->IndexCount = IndexCountPerInstance;
-      draw_argument->StartIndex = StartIndexLocation;
-      draw_argument->InstanceCount = InstanceCount;
-      draw_argument->StartInstance = BaseInstance;
+      DXMT_DRAW_INDEXED_ARGUMENTS *draw_arugment = enc.getMappedArgumentBuffer<DXMT_DRAW_INDEXED_ARGUMENTS>(draw_arguments_offset);
+      draw_arugment->BaseVertex = BaseVertexLocation;
+      draw_arugment->IndexCount = IndexCountPerInstance;
+      draw_arugment->StartIndex = StartIndexLocation;
+      draw_arugment->InstanceCount = InstanceCount;
+      draw_arugment->StartInstance = BaseInstance;
 
       auto PatchCountPerInstance = IndexCountPerInstance / NumControlPoint;
       auto PatchPerGroup = 32 / enc.tess_threads_per_patch;
@@ -1464,7 +1750,6 @@ public:
 
       auto [index_buffer, index_sub_offset] = enc.currentIndexBuffer();
       enc.bumpVisibilityResultOffset();
-      enc.resolveRenderPassBarrier();
       auto &cmd = enc.encodeRenderCommand<wmtcmd_render_dxmt_tessellation_mesh_draw_indexed>();
       cmd.type = WMTRenderCommandDXMTTessellationMeshDrawIndexed;
       cmd.draw_arguments_offset = enc.getFinalArgumentBufferOffset(draw_arguments_offset);
@@ -1485,11 +1770,11 @@ public:
     auto draw_arguments_offset = PreAllocateArgumentBuffer(sizeof(DXMT_DRAW_ARGUMENTS), 32);
     auto max_object_threadgroups = max_object_threadgroups_;
     EmitOP([=, topo = state_.InputAssembler.Topology](ArgumentEncodingContext &enc) {
-      DXMT_DRAW_ARGUMENTS *draw_argument = enc.getMappedArgumentBuffer<DXMT_DRAW_ARGUMENTS>(draw_arguments_offset);
-      draw_argument->StartVertex = StartVertexLocation;
-      draw_argument->VertexCount = VertexCountPerInstance;
-      draw_argument->InstanceCount = InstanceCount;
-      draw_argument->StartInstance = StartInstanceLocation;
+      DXMT_DRAW_ARGUMENTS *draw_arugment = enc.getMappedArgumentBuffer<DXMT_DRAW_ARGUMENTS>(draw_arguments_offset);
+      draw_arugment->StartVertex = StartVertexLocation;
+      draw_arugment->VertexCount = VertexCountPerInstance;
+      draw_arugment->InstanceCount = InstanceCount;
+      draw_arugment->StartInstance = StartInstanceLocation;
 
       auto [vertex_per_warp, vertex_increment_per_wrap] = get_gs_vertex_count(topo);
       auto warp_count = (VertexCountPerInstance - 1) / vertex_increment_per_wrap + 1;
@@ -1500,7 +1785,6 @@ public:
       }
 
       enc.bumpVisibilityResultOffset();
-      enc.resolveRenderPassBarrier();
       auto &cmd = enc.encodeRenderCommand<wmtcmd_render_dxmt_geometry_draw>();
       cmd.type = WMTRenderCommandDXMTGeometryDraw;
       cmd.draw_arguments_offset = enc.getFinalArgumentBufferOffset(draw_arguments_offset);
@@ -1519,12 +1803,12 @@ public:
     auto draw_arguments_offset = PreAllocateArgumentBuffer(sizeof(DXMT_DRAW_INDEXED_ARGUMENTS), 32);
     auto max_object_threadgroups = max_object_threadgroups_;
     EmitOP([=, topo = state_.InputAssembler.Topology](ArgumentEncodingContext &enc) {
-      DXMT_DRAW_INDEXED_ARGUMENTS *draw_argument = enc.getMappedArgumentBuffer<DXMT_DRAW_INDEXED_ARGUMENTS>(draw_arguments_offset);
-      draw_argument->BaseVertex = BaseVertexLocation;
-      draw_argument->IndexCount = IndexCountPerInstance;
-      draw_argument->StartIndex = StartIndexLocation;
-      draw_argument->InstanceCount = InstanceCount;
-      draw_argument->StartInstance = BaseInstance;
+      DXMT_DRAW_INDEXED_ARGUMENTS *draw_arugment = enc.getMappedArgumentBuffer<DXMT_DRAW_INDEXED_ARGUMENTS>(draw_arguments_offset);
+      draw_arugment->BaseVertex = BaseVertexLocation;
+      draw_arugment->IndexCount = IndexCountPerInstance;
+      draw_arugment->StartIndex = StartIndexLocation;
+      draw_arugment->InstanceCount = InstanceCount;
+      draw_arugment->StartInstance = BaseInstance;
 
       auto [index_buffer, index_sub_offset] = enc.currentIndexBuffer();
       auto [vertex_per_warp, vertex_increment_per_wrap] = get_gs_vertex_count(topo);
@@ -1536,7 +1820,6 @@ public:
       }
 
       enc.bumpVisibilityResultOffset();
-      enc.resolveRenderPassBarrier();
       auto &cmd = enc.encodeRenderCommand<wmtcmd_render_dxmt_geometry_draw_indexed>();
       cmd.type = WMTRenderCommandDXMTGeometryDrawIndexed;
       cmd.draw_arguments_offset = enc.getFinalArgumentBufferOffset(draw_arguments_offset);
@@ -1569,15 +1852,12 @@ public:
     auto IndexType =
         state_.InputAssembler.IndexBufferFormat == DXGI_FORMAT_R32_UINT ? WMTIndexTypeUInt32 : WMTIndexTypeUInt16;
     auto IndexBufferOffset = state_.InputAssembler.IndexBufferOffset;
-    if (auto bindable = GetResourceCommon(pBufferForArgs)) {
+    if (auto bindable = reinterpret_cast<D3D11ResourceCommon *>(pBufferForArgs)) {
       EmitOP([IndexType, IndexBufferOffset, Primitive, ArgBuffer = bindable->buffer(),
-              AlignedByteOffsetForArgs](ArgumentEncodingContext &enc) {
-        auto [buffer, buffer_offset] = enc.access<PipelineStage::Vertex>(
-            ArgBuffer, AlignedByteOffsetForArgs, sizeof(DXMT_DRAW_INDEXED_ARGUMENTS), ResourceAccess::Read
-        );
+            AlignedByteOffsetForArgs](ArgumentEncodingContext &enc) {
+        auto [buffer, buffer_offset] = enc.access<true>(ArgBuffer, AlignedByteOffsetForArgs, 20, DXMT_ENCODER_RESOURCE_ACESS_READ);
         enc.bumpVisibilityResultOffset();
         auto [index_buffer, index_sub_offset] = enc.currentIndexBuffer();
-        enc.resolveRenderPassBarrier();
         auto &cmd = enc.encodeRenderCommand<wmtcmd_render_draw_indexed_indirect>();
         cmd.type = WMTRenderCommandDrawIndexedIndirect;
         cmd.primitive_type = Primitive;
@@ -1608,17 +1888,14 @@ public:
     if (status == DrawCallStatus::Tessellation) {
       return TessellationDrawIndirect(ControlPointCount, pBufferForArgs, AlignedByteOffsetForArgs);
     }
-    if (auto bindable = GetResourceCommon(pBufferForArgs)) {
+    if (auto bindable = reinterpret_cast<D3D11ResourceCommon *>(pBufferForArgs)) {
       EmitOP([Primitive, ArgBuffer = bindable->buffer(), AlignedByteOffsetForArgs](ArgumentEncodingContext &enc) {
-        auto [buffer, buffer_offset] = enc.access<PipelineStage::Vertex>(
-            ArgBuffer, AlignedByteOffsetForArgs, sizeof(DXMT_DRAW_ARGUMENTS), ResourceAccess::Read
-        );
+        auto [buffer, buffer_offset] = enc.access<true>(ArgBuffer, AlignedByteOffsetForArgs, 20, DXMT_ENCODER_RESOURCE_ACESS_READ);
         enc.bumpVisibilityResultOffset();
-        enc.resolveRenderPassBarrier();
         auto &cmd = enc.encodeRenderCommand<wmtcmd_render_draw_indirect>();
         cmd.type = WMTRenderCommandDrawIndirect;
         cmd.primitive_type = Primitive;
-        cmd.indirect_args_buffer = buffer->buffer();
+        cmd.indirect_args_buffer = buffer->buffer();;
         cmd.indirect_args_offset = AlignedByteOffsetForArgs + buffer_offset;
       });
     }
@@ -1629,13 +1906,11 @@ public:
     ID3D11Buffer *pBufferForArgs, UINT AlignedByteOffsetForArgs
   ) {
     auto max_object_threadgroups = max_object_threadgroups_;
-    if (auto bindable = GetResourceCommon(pBufferForArgs)) {
+    if (auto bindable = reinterpret_cast<D3D11ResourceCommon *>(pBufferForArgs)) {
       EmitOP([=, topo = state_.InputAssembler.Topology, ArgBuffer = bindable->buffer()](ArgumentEncodingContext &enc) {
-        auto [buffer, buffer_offset] = enc.access<PipelineStage::Vertex>(
-            ArgBuffer, AlignedByteOffsetForArgs, sizeof(DXMT_DRAW_ARGUMENTS), ResourceAccess::Read
-        );
+        auto [buffer, buffer_offset] = enc.access<true>(ArgBuffer, AlignedByteOffsetForArgs, 20, DXMT_ENCODER_RESOURCE_ACESS_READ);
         auto dispatch_arg = enc.allocateTempBuffer1(sizeof(DXMT_DISPATCH_ARGUMENTS), 4);
-
+  
         auto [vertex_per_warp, vertex_increment_per_wrap] = get_gs_vertex_count(topo);
   
         enc.bumpVisibilityResultOffset();
@@ -1643,7 +1918,6 @@ public:
           buffer->buffer(), buffer->gpuAddress() + buffer_offset, AlignedByteOffsetForArgs, vertex_increment_per_wrap,
           dispatch_arg.gpu_buffer, dispatch_arg.gpu_address, dispatch_arg.offset, max_object_threadgroups
         );
-        enc.resolveRenderPassBarrier();
         auto &cmd = enc.encodeRenderCommand<wmtcmd_render_dxmt_geometry_draw_indirect>();
         cmd.type = WMTRenderCommandDXMTGeometryDrawIndirect;
         cmd.dispatch_args_buffer = dispatch_arg.gpu_buffer;
@@ -1663,13 +1937,11 @@ public:
     auto IndexBufferOffset = state_.InputAssembler.IndexBufferOffset;
     auto max_object_threadgroups = max_object_threadgroups_;
 
-    if (auto bindable = GetResourceCommon(pBufferForArgs)) {
+    if (auto bindable = reinterpret_cast<D3D11ResourceCommon *>(pBufferForArgs)) {
       EmitOP([=, topo = state_.InputAssembler.Topology, ArgBuffer = bindable->buffer()](ArgumentEncodingContext &enc) {
-        auto [buffer, buffer_offset] = enc.access<PipelineStage::Vertex>(
-            ArgBuffer, AlignedByteOffsetForArgs, sizeof(DXMT_DRAW_INDEXED_ARGUMENTS), ResourceAccess::Read
-        );
+        auto [buffer, buffer_offset] = enc.access<true>(ArgBuffer, AlignedByteOffsetForArgs, 20, DXMT_ENCODER_RESOURCE_ACESS_READ);
         auto dispatch_arg = enc.allocateTempBuffer1(sizeof(DXMT_DISPATCH_ARGUMENTS), 4);
-
+  
         auto [vertex_per_warp, vertex_increment_per_wrap] = get_gs_vertex_count(topo);
         auto [index_buffer, index_sub_offset] = enc.currentIndexBuffer();
   
@@ -1678,7 +1950,6 @@ public:
           buffer->buffer(), buffer->gpuAddress() + buffer_offset, AlignedByteOffsetForArgs, vertex_increment_per_wrap,
           dispatch_arg.gpu_buffer, dispatch_arg.gpu_address, dispatch_arg.offset, max_object_threadgroups
         );
-        enc.resolveRenderPassBarrier();
         auto &cmd = enc.encodeRenderCommand<wmtcmd_render_dxmt_geometry_draw_indexed_indirect>();
         cmd.type = WMTRenderCommandDXMTGeometryDrawIndexedIndirect;
         cmd.dispatch_args_buffer = dispatch_arg.gpu_buffer;
@@ -1698,13 +1969,11 @@ public:
     UINT NumControlPoint, ID3D11Buffer *pBufferForArgs, UINT AlignedByteOffsetForArgs
   ) {
     auto max_object_threadgroups = max_object_threadgroups_;
-    if (auto bindable = GetResourceCommon(pBufferForArgs)) {
+    if (auto bindable = reinterpret_cast<D3D11ResourceCommon *>(pBufferForArgs)) {
       EmitOP([=, ArgBuffer = bindable->buffer()](ArgumentEncodingContext &enc) {
-        auto [buffer, buffer_offset] = enc.access<PipelineStage::Vertex>(
-            ArgBuffer, AlignedByteOffsetForArgs, sizeof(DXMT_DRAW_ARGUMENTS), ResourceAccess::Read
-        );
+        auto [buffer, buffer_offset] = enc.access<true>(ArgBuffer, AlignedByteOffsetForArgs, 20, DXMT_ENCODER_RESOURCE_ACESS_READ);
         auto dispatch_arg = enc.allocateTempBuffer1(sizeof(DXMT_DISPATCH_ARGUMENTS), 4);
-
+  
         auto PatchPerGroup = 32 / enc.tess_threads_per_patch;
         auto ThreadsPerPatch = enc.tess_threads_per_patch;
   
@@ -1714,7 +1983,6 @@ public:
             AlignedByteOffsetForArgs, NumControlPoint, PatchPerGroup,
             dispatch_arg.gpu_buffer, dispatch_arg.gpu_address,
             dispatch_arg.offset, max_object_threadgroups);
-        enc.resolveRenderPassBarrier();
         auto &cmd = enc.encodeRenderCommand<wmtcmd_render_dxmt_tessellation_mesh_draw_indirect>();
         cmd.type = WMTRenderCommandDXMTTessellationMeshDrawIndirect;
         cmd.dispatch_args_buffer = dispatch_arg.gpu_buffer;
@@ -1735,13 +2003,11 @@ public:
     auto IndexBufferOffset = state_.InputAssembler.IndexBufferOffset;
     auto max_object_threadgroups = max_object_threadgroups_;
 
-    if (auto bindable = GetResourceCommon(pBufferForArgs)) {
+    if (auto bindable = reinterpret_cast<D3D11ResourceCommon *>(pBufferForArgs)) {
       EmitOP([=, ArgBuffer = bindable->buffer()](ArgumentEncodingContext &enc) {
-        auto [buffer, buffer_offset] = enc.access<PipelineStage::Vertex>(
-            ArgBuffer, AlignedByteOffsetForArgs, sizeof(DXMT_DRAW_INDEXED_ARGUMENTS), ResourceAccess::Read
-        );
+        auto [buffer, buffer_offset] = enc.access<true>(ArgBuffer, AlignedByteOffsetForArgs, 20, DXMT_ENCODER_RESOURCE_ACESS_READ);
         auto dispatch_arg = enc.allocateTempBuffer1(sizeof(DXMT_DISPATCH_ARGUMENTS), 4);
-
+  
         auto PatchPerGroup = 32 / enc.tess_threads_per_patch;
         auto ThreadsPerPatch = enc.tess_threads_per_patch;
         auto [index_buffer, index_sub_offset] = enc.currentIndexBuffer();
@@ -1752,7 +2018,6 @@ public:
             AlignedByteOffsetForArgs, NumControlPoint, PatchPerGroup,
             dispatch_arg.gpu_buffer, dispatch_arg.gpu_address,
             dispatch_arg.offset, max_object_threadgroups);
-        enc.resolveRenderPassBarrier();
         auto &cmd = enc.encodeRenderCommand<wmtcmd_render_dxmt_tessellation_mesh_draw_indexed_indirect>();
         cmd.type = WMTRenderCommandDXMTTessellationMeshDrawIndexedIndirect;
         cmd.dispatch_args_buffer = dispatch_arg.gpu_buffer;
@@ -1784,7 +2049,6 @@ public:
     if (!PreDispatch())
       return;
     EmitOP([ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ](ArgumentEncodingContext &enc) {
-      enc.resolveComputePassBarrier();
       auto &cmd = enc.encodeComputeCommand<wmtcmd_compute_dispatch>();
       cmd.type = WMTComputeCommandDispatch;
       cmd.size = {ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ};
@@ -1798,10 +2062,9 @@ public:
 
     if (!PreDispatch())
       return;
-    if (auto bindable = GetResourceCommon(pBufferForArgs)) {
+    if (auto bindable = reinterpret_cast<D3D11ResourceCommon *>(pBufferForArgs)) {
       EmitOP([AlignedByteOffsetForArgs, ArgBuffer = bindable->buffer()](ArgumentEncodingContext &enc) {
-        auto [buffer, buffer_offset] = enc.access(ArgBuffer, AlignedByteOffsetForArgs, 12, ResourceAccess::Read);
-        enc.resolveComputePassBarrier();
+        auto [buffer, buffer_offset] = enc.access(ArgBuffer, AlignedByteOffsetForArgs, 12, DXMT_ENCODER_RESOURCE_ACESS_READ);
         auto &cmd = enc.encodeComputeCommand<wmtcmd_compute_dispatch_indirect>();
         cmd.type = WMTComputeCommandDispatchIndirect;
         cmd.indirect_args_buffer = buffer->buffer();;
@@ -1848,7 +2111,44 @@ public:
   void
   STDMETHODCALLTYPE
   SwapDeviceContextState(ID3DDeviceContextState *pState, ID3DDeviceContextState **ppPreviousState) override {
-    UNIMPLEMENTED("SwapDeviceContextState");
+    /* madeira-bcd: context state swap (tools/patch-dxmt-context-state-swap.py) */
+    std::lock_guard<mutex_t> lock(mutex);
+    static bool s_swapNoted = false;
+    if (!std::exchange(s_swapNoted, true))
+      Logger::info("[d3d11] madeira-bcd: SwapDeviceContextState in use (context state swap)");
+
+    if (ppPreviousState)
+      *ppPreviousState = nullptr;
+    if (!pState)
+      return;
+
+    Com<MTLD3D11DeviceContextState> next = static_cast<MTLD3D11DeviceContextState *>(pState);
+    Com<MTLD3D11DeviceContextState> previous = std::move(current_state_object_);
+    if (previous == nullptr)
+      previous = new MTLD3D11DeviceContextState(device);
+    if (ppPreviousState)
+      *ppPreviousState = previous.ref();
+    if (previous.ptr() == next.ptr()) {
+      current_state_object_ = std::move(next);
+      return;
+    }
+
+    previous->state = std::move(state_);
+    ResetEncodingContextState();
+    state_ = std::move(next->state);
+    next->state = {};
+    current_state_object_ = std::move(next);
+
+    if (state_.InputAssembler.IndexBuffer) {
+      EmitST([buffer = state_.InputAssembler.IndexBuffer->buffer()](ArgumentEncodingContext &enc) mutable {
+        enc.bindIndexBuffer(forward_rc(buffer));
+      });
+    }
+    dirty_state.set(DirtyState::DepthStencilState);
+    dirty_state.set(DirtyState::RasterizerState);
+    dirty_state.set(DirtyState::BlendFactorAndStencilRef);
+    dirty_state.set(DirtyState::Viewport);
+    dirty_state.set(DirtyState::Scissors);
   }
 
   void
@@ -1912,9 +2212,8 @@ public:
   IASetIndexBuffer(ID3D11Buffer *pIndexBuffer, DXGI_FORMAT Format, UINT Offset) override {
     std::lock_guard<mutex_t> lock(mutex);
 
-    auto pBuffer = GetResourceCommon(pIndexBuffer);
-    if (pBuffer && (pBuffer->bindFlags() & D3D11_BIND_INDEX_BUFFER) && ValidateIAHazard(pBuffer)) {
-      state_.InputAssembler.IndexBuffer = pBuffer;
+    if (auto expected = reinterpret_cast<D3D11ResourceCommon *>(pIndexBuffer)) {
+      state_.InputAssembler.IndexBuffer = expected;
       EmitST([buffer = state_.InputAssembler.IndexBuffer->buffer()](ArgumentEncodingContext &enc) mutable {
         enc.bindIndexBuffer(forward_rc(buffer));
       });
@@ -2175,40 +2474,17 @@ public:
     GetSamplers<PipelineStage::Geometry>(StartSlot, NumSamplers, ppSamplers);
   }
 
-  bool
-  ValidateMultiSOTargets(UINT NumBuffers, ID3D11Buffer *const *ppSOTargets) {
-    for (unsigned i = 0; i < NumBuffers; i++) {
-      if (auto buffer = ppSOTargets[i]) {
-        for (unsigned j = 0; j < i; j++) {
-          if (buffer == ppSOTargets[j])
-            return false;
-        }
-      }
-    }
-    return true;
-  }
-
-  template <typename TView>
-  void
-  SOResolveSRVHazard(TView *pOutputView) {
-    // well, they do the same thing
-    OMResolveSRVHazard<TView>(pOutputView);
-  }
-
   void
   STDMETHODCALLTYPE
   SOSetTargets(UINT NumBuffers, ID3D11Buffer *const *ppSOTargets, const UINT *pOffsets) override {
     std::lock_guard<mutex_t> lock(mutex);
 
-    if (!ValidateMultiSOTargets(NumBuffers, ppSOTargets))
-      return;
-
     if (NumBuffers == 0) {
       NumBuffers = 4; // see msdn description of SOSetTargets
     }
     for (unsigned slot = 0; slot < NumBuffers; slot++) {
-      auto pBuffer = ppSOTargets ? GetResourceCommon(ppSOTargets[slot]) : nullptr;
-      if (pBuffer && (pBuffer->bindFlags() & D3D11_BIND_STREAM_OUTPUT)) {
+      auto pBuffer = ppSOTargets ? ppSOTargets[slot] : nullptr;
+      if (pBuffer) {
         bool replaced = false;
         auto &entry = state_.StreamOutput.Targets.bind(slot, {pBuffer}, replaced);
         if (!replaced) {
@@ -2219,17 +2495,8 @@ public:
           }
           continue;
         }
-        entry.Buffer = pBuffer;
+        entry.Buffer = reinterpret_cast<D3D11ResourceCommon *>(pBuffer);
         entry.Offset = pOffsets ? pOffsets[slot] : 0;
-        SOResolveSRVHazard(pBuffer);
-        ResolveIAHazard(pBuffer);
-        /**
-         * We should also unbind output of hazard, but
-         * - `ValidateMultiSOTargets` checks all SO hazard-free
-         * - UAV resource cannot be SO at the same time
-         * - DSV can't even be a buffer
-         * - RTV is questionable: we don't support buffer-backed RTV at the moment
-         */
       } else {
         state_.StreamOutput.Targets.unbind(slot);
       }
@@ -2438,57 +2705,7 @@ public:
   ) override {
     std::lock_guard<mutex_t> lock(mutex);
 
-    if (StartSlot + NumUAVs > D3D11_1_UAV_SLOT_COUNT)
-      return;
-    if (!ValidateMultiOutput(0, nullptr, NumUAVs, ppUnorderedAccessViews))
-      return;
-
-    auto &UAVs = state_.ComputeStageUAV.UAVs;
-
-    for (const auto &[Slot, Bound] : UAVs) {
-      if (Slot >= StartSlot && Slot < (StartSlot + NumUAVs))
-        continue;
-      for (uint32_t i = 0; i < NumUAVs; i++) {
-        auto pUAV = static_cast<D3D11UnorderedAccessView *>(ppUnorderedAccessViews[i]);
-        if (CheckOverlap(Bound.View.ptr(), pUAV) && UAVs.unbind(Slot)) {
-          EmitST([=](ArgumentEncodingContext &enc) {
-            enc.bindOutputBuffer<PipelineStage::Compute>(Slot, {}, 0, {}, {});
-          });
-        }
-      }
-    }
-
-    for (unsigned Slot = StartSlot; Slot < StartSlot + NumUAVs; Slot++) {
-      auto pUAV = static_cast<D3D11UnorderedAccessView *>(ppUnorderedAccessViews[Slot - StartSlot]);
-      auto InitialCount = pUAVInitialCounts ? pUAVInitialCounts[Slot - StartSlot] : ~0u;
-      if (pUAV) {
-        bool replaced = false;
-        auto &entry = UAVs.bind(Slot, {pUAV}, replaced);
-        if (InitialCount != ~0u) {
-          UpdateUAVCounter(pUAV, InitialCount);
-        }
-        if (!replaced)
-          continue;
-        entry.View = pUAV;
-        if (auto buffer = pUAV->buffer()) {
-          EmitST([=, buffer = std::move(buffer), viewId = pUAV->viewId(), counter = pUAV->counter(),
-                  slice = pUAV->bufferSlice()](ArgumentEncodingContext &enc) mutable {
-            enc.bindOutputBuffer<PipelineStage::Compute>(Slot, forward_rc(buffer), viewId, forward_rc(counter), slice);
-          });
-        } else {
-          EmitST([=, texture = pUAV->texture(), viewId = pUAV->viewId()](ArgumentEncodingContext &enc) mutable {
-            enc.bindOutputTexture<PipelineStage::Compute>(Slot, forward_rc(texture), viewId);
-          });
-        }
-        ResolveSRVHazard<PipelineStage::Compute>(pUAV);
-      } else {
-        if (UAVs.unbind(Slot)) {
-          EmitST([=](ArgumentEncodingContext &enc) {
-            enc.bindOutputBuffer<PipelineStage::Compute>(Slot, {}, 0, {}, {});
-          });
-        }
-      }
-    }
+    SetUnorderedAccessView<PipelineStage::Compute>(StartSlot, NumUAVs, ppUnorderedAccessViews, pUAVInitialCounts);
   }
 
   void
@@ -2572,7 +2789,7 @@ public:
       UINT NumViews, ID3D11RenderTargetView *const *ppRenderTargetViews, ID3D11DepthStencilView *pDepthStencilView
   ) override {
     OMSetRenderTargetsAndUnorderedAccessViews(
-        NumViews, ppRenderTargetViews, pDepthStencilView, NumViews, 0, NULL, NULL
+        NumViews, ppRenderTargetViews, pDepthStencilView, 0, D3D11_KEEP_UNORDERED_ACCESS_VIEWS, NULL, NULL
     );
   }
 
@@ -2588,7 +2805,7 @@ public:
   ValidateSetRenderTargets(
       UINT NumRTVs, ID3D11RenderTargetView *const *ppRenderTargetViews, ID3D11DepthStencilView *pDepthStencilView
   ) {
-    const MTL_RENDER_PASS_ATTACHMENT_DESC *ref = nullptr;
+    MTL_RENDER_PASS_ATTACHMENT_DESC *ref = nullptr;
 
     auto dsv = static_cast<D3D11DepthStencilView *>(pDepthStencilView);
     UINT render_target_array_length = 0, sample_count = 1, width = 0, height = 0;
@@ -2639,134 +2856,6 @@ public:
     return true;
   };
 
-  bool
-  ValidateMultiOutput(
-      UINT NumRTVs, ID3D11RenderTargetView *const *ppRTVs, UINT NumUAVs, ID3D11UnorderedAccessView *const *ppUAVs
-  ) {
-    if (NumRTVs == D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL)
-      NumRTVs = 0;
-    if (NumUAVs == D3D11_KEEP_UNORDERED_ACCESS_VIEWS)
-      NumUAVs = 0;
-
-    for (unsigned i = 0; i < NumRTVs; i++) {
-      if (auto pRTV = static_cast<D3D11RenderTargetView *>(ppRTVs[i])) {
-        for (unsigned j = 0; j < i; j++) {
-          if (CheckOverlap(pRTV, static_cast<D3D11RenderTargetView *>(ppRTVs[j])))
-            return false;
-        }
-        if (pRTV->bindFlags() & D3D11_BIND_UNORDERED_ACCESS) {
-          for (uint32_t j = 0; j < NumUAVs; j++) {
-            if (CheckOverlap(pRTV, static_cast<D3D11UnorderedAccessView *>(ppUAVs[j])))
-              return false;
-          }
-        }
-      }
-    }
-
-    for (unsigned i = 0; i < NumUAVs; i++) {
-      if (auto pUAV = static_cast<D3D11UnorderedAccessView *>(ppUAVs[i])) {
-        for (uint32_t j = 0; j < i; j++) {
-          if (CheckOverlap(pUAV, static_cast<D3D11UnorderedAccessView *>(ppUAVs[j])))
-            return false;
-        }
-      }
-    }
-
-    return true;
-  }
-
-  /**
-  Resolve hazards when OM UAV is updated while RTV is kept
-  Unbound RTV if a subresource conflict
-  No DSV check as DSV^UAV = 1
-  */
-  bool
-  OMResolveRTVHazard(D3D11UnorderedAccessView *pUAV) {
-    if (!pUAV || (pUAV->bindFlags() & D3D11_BIND_RENDER_TARGET) == 0)
-      return false;
-
-    bool hazard = false;
-
-    for (unsigned slot = 0; slot < state_.OutputMerger.NumRTVs; slot++) {
-      if (CheckOverlap(state_.OutputMerger.RTVs[slot].ptr(), pUAV)) {
-        state_.OutputMerger.RTVs[slot] = nullptr;
-        hazard = true;
-      }
-    }
-
-    return hazard;
-  }
-
-  template <PipelineStage Stage, typename TViewOrBuffer>
-  bool
-  ResolveSRVHazard(TViewOrBuffer *pViewOrBuffer) {
-    if (!pViewOrBuffer || (pViewOrBuffer->bindFlags() & D3D11_BIND_SHADER_RESOURCE) == 0)
-      return false;
-
-    bool hazard = false;
-
-    auto &SRVs = state_.ShaderStages[Stage].SRVs;
-
-    for (auto it = SRVs.hazard_begin(); it != SRVs.hazard_end(); it++) {
-      const auto & [Slot, Bound] = *it;
-      if (CheckOverlap(Bound.SRV.ptr(), pViewOrBuffer)) {
-        if (SRVs.unbind(Slot)) {
-          EmitST([=](ArgumentEncodingContext& enc) {
-            enc.bindBuffer<Stage>(Slot, {}, 0, {});
-          });
-        }
-        hazard = true;
-      }
-    }
-
-    return hazard;
-  }
-
-  template <typename TViewOrBuffer>
-  bool
-  ResolveIAHazard(TViewOrBuffer *pViewOrBuffer) {
-    if (!pViewOrBuffer)
-      return false;
-
-    bool hazard = false;
-
-    if (pViewOrBuffer->bindFlags() & D3D11_BIND_INDEX_BUFFER) {
-      if (CheckOverlap(state_.InputAssembler.IndexBuffer.ptr(), pViewOrBuffer)) {
-        state_.InputAssembler.IndexBuffer = nullptr;
-        state_.InputAssembler.IndexBufferFormat = DXGI_FORMAT_UNKNOWN;
-        state_.InputAssembler.IndexBufferOffset = 0;
-        EmitST([](ArgumentEncodingContext &enc) { enc.bindIndexBuffer({}); });
-        hazard = true;
-      }
-    }
-
-    if (pViewOrBuffer->bindFlags() & D3D11_BIND_VERTEX_BUFFER) {
-      for (auto it = state_.InputAssembler.VertexBuffers.hazard_begin();
-           it != state_.InputAssembler.VertexBuffers.hazard_end(); it++) {
-        const auto &[Slot, Bound] = *it;
-        if (CheckOverlap(Bound.Buffer.ptr(), pViewOrBuffer)) {
-          if (state_.InputAssembler.VertexBuffers.unbind(Slot)) {
-            EmitST([=](ArgumentEncodingContext &enc) { enc.bindVertexBuffer(Slot, 0, 0, {}); });
-          }
-          hazard = true;
-        }
-      }
-    }
-
-    return hazard;
-  }
-
-  template <typename TView>
-  void
-  OMResolveSRVHazard(TView *pOutputView) {
-    // FIXME: should compute stage be resolved?
-    ResolveSRVHazard<PipelineStage::Vertex>(pOutputView);
-    ResolveSRVHazard<PipelineStage::Domain>(pOutputView);
-    ResolveSRVHazard<PipelineStage::Hull>(pOutputView);
-    ResolveSRVHazard<PipelineStage::Geometry>(pOutputView);
-    ResolveSRVHazard<PipelineStage::Pixel>(pOutputView);
-  }
-
   void
   STDMETHODCALLTYPE
   OMSetRenderTargetsAndUnorderedAccessViews(
@@ -2776,8 +2865,6 @@ public:
   ) override {
     std::lock_guard<mutex_t> lock(mutex);
 
-    if (!ValidateMultiOutput(NumRTVs, ppRenderTargetViews, NumUAVs, ppUnorderedAccessViews))
-      return;
 
     bool should_invalidate_pass = false;
 
@@ -2795,7 +2882,6 @@ public:
             continue;
           BoundRTVs[rtv_index] = rtv;
           should_invalidate_pass = true;
-          OMResolveSRVHazard(rtv);
         } else {
           if (BoundRTVs[rtv_index]) {
             should_invalidate_pass = true;
@@ -2809,7 +2895,6 @@ public:
         if (state_.OutputMerger.DSV.ptr() != dsv) {
           state_.OutputMerger.DSV = dsv;
           should_invalidate_pass = true;
-          OMResolveSRVHazard(dsv);
         }
       } else {
         if (state_.OutputMerger.DSV) {
@@ -2820,53 +2905,7 @@ public:
     }
 
     if (NumUAVs != D3D11_KEEP_UNORDERED_ACCESS_VIEWS) {
-      auto MinUAV = NumUAVs ? UAVStartSlot : D3D11_1_UAV_SLOT_COUNT;
-      auto MaxUAV = NumUAVs ? UAVStartSlot + NumUAVs : 0u;
-      auto OldMinUAV = std::exchange(state_.OutputMerger.MinUAVBinding, MinUAV);
-      auto OldMaxUAV = std::exchange(state_.OutputMerger.MaxUAVBinding, MaxUAV);
-      auto &UAVs = state_.OutputMerger.UAVs;
-      for (unsigned Slot = std::min(MinUAV, OldMinUAV); Slot < std::max(MaxUAV, OldMaxUAV); Slot++) {
-        D3D11UnorderedAccessView *pUAV = nullptr;
-        UINT InitialCount = ~0u;
-        if (Slot >= UAVStartSlot && Slot < UAVStartSlot + NumUAVs) {
-          pUAV = static_cast<D3D11UnorderedAccessView *>(ppUnorderedAccessViews[Slot - UAVStartSlot]);
-          InitialCount = pUAVInitialCounts ? pUAVInitialCounts[Slot - UAVStartSlot] : ~0u;
-        }
-        if (pUAV) {
-          bool replaced = false;
-          auto &entry = UAVs.bind(Slot, {pUAV}, replaced);
-          if (InitialCount != ~0u) {
-            UpdateUAVCounter(pUAV, InitialCount);
-          }
-          if (!replaced)
-            continue;
-          entry.View = pUAV;
-          if (auto buffer = pUAV->buffer()) {
-            EmitST([=, buffer = std::move(buffer), viewId = pUAV->viewId(), counter = pUAV->counter(),
-                    slice = pUAV->bufferSlice()](ArgumentEncodingContext &enc) mutable {
-              enc.bindOutputBuffer<PipelineStage::Pixel>(Slot, forward_rc(buffer), viewId, forward_rc(counter), slice);
-            });
-          } else {
-            EmitST([=, texture = pUAV->texture(), viewId = pUAV->viewId()](ArgumentEncodingContext &enc) mutable {
-              enc.bindOutputTexture<PipelineStage::Pixel>(Slot, forward_rc(texture), viewId);
-            });
-          }
-
-          OMResolveSRVHazard(pUAV);
-          ResolveIAHazard(pUAV);
-        } else {
-          if (UAVs.unbind(Slot)) {
-            EmitST([=](ArgumentEncodingContext &enc) {
-              enc.bindOutputBuffer<PipelineStage::Pixel>(Slot, {}, 0, {}, {});
-            });
-          }
-        }
-
-        // No check on SO as SO^UAV = 1
-
-        if (NumRTVs != D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL)
-          should_invalidate_pass |= OMResolveRTVHazard(pUAV);
-      }
+      SetUnorderedAccessView<PipelineStage::Pixel>(UAVStartSlot, NumUAVs, ppUnorderedAccessViews, pUAVInitialCounts);
     }
 
     if (should_invalidate_pass) {
@@ -3005,10 +3044,11 @@ public:
 
     if (pRasterizerState) {
       if (auto expected = com_cast<IMTLD3D11RasterizerState>(pRasterizerState)) {
-        if (state_.Rasterizer.RasterizerState == expected.ptr())
-          return;
         auto current_rs =
             state_.Rasterizer.RasterizerState ? state_.Rasterizer.RasterizerState : default_rasterizer_state;
+        if (current_rs == expected.ptr()) {
+          return;
+        }
         if (current_rs->IsScissorEnabled() != expected->IsScissorEnabled()) {
           dirty_state.set(DirtyState::Scissors);
         }
@@ -3139,7 +3179,7 @@ public:
       const D3D11_TILE_REGION_SIZE *region_sizes, ID3D11Buffer *pool, UINT range_count, const UINT *range_flags,
       const UINT *pool_start_offsets, const UINT *range_tile_counts, UINT flags
   ) override {
-    UNIMPLEMENTED("tiled resource: update mapping");
+    IMPLEMENT_ME
   };
 
   HRESULT STDMETHODCALLTYPE CopyTileMappings(
@@ -3147,52 +3187,46 @@ public:
       ID3D11Resource *src_resource, const D3D11_TILED_RESOURCE_COORDINATE *src_start_coordinate,
       const D3D11_TILE_REGION_SIZE *region_size, UINT flags
   ) override {
-    UNIMPLEMENTED("tiled resource: copy mapping");
+    IMPLEMENT_ME
   };
 
   void STDMETHODCALLTYPE CopyTiles(
       ID3D11Resource *resource, const D3D11_TILED_RESOURCE_COORDINATE *start_coordinate,
       const D3D11_TILE_REGION_SIZE *size, ID3D11Buffer *buffer, UINT64 start_offset, UINT flags
   ) override {
-    UNIMPLEMENTED("tiled resource: copy tiles");
+    IMPLEMENT_ME
   };
 
   void STDMETHODCALLTYPE UpdateTiles(
       ID3D11Resource *dst_resource, const D3D11_TILED_RESOURCE_COORDINATE *dst_start_coordinate,
       const D3D11_TILE_REGION_SIZE *dst_region_size, const void *src_data, UINT flags
   ) override {
-    UNIMPLEMENTED("tiled resource: update tiles");
+    IMPLEMENT_ME
   };
 
-  HRESULT STDMETHODCALLTYPE ResizeTilePool(ID3D11Buffer *pool, UINT64 size) override {
-    UNIMPLEMENTED("tiled resource: resize");
-  };
+  HRESULT STDMETHODCALLTYPE ResizeTilePool(ID3D11Buffer *pool, UINT64 size) override { IMPLEMENT_ME };
 
   void STDMETHODCALLTYPE
   TiledResourceBarrier(ID3D11DeviceChild *before_barrier, ID3D11DeviceChild *after_barrier) override {
-    UNIMPLEMENTED("tiled resource: barrier");
+    IMPLEMENT_ME
   };
 
-  WINBOOL STDMETHODCALLTYPE
-  IsAnnotationEnabled() override {
-    return annotation_.GetStatus();
-  };
+  WINBOOL STDMETHODCALLTYPE IsAnnotationEnabled() override { IMPLEMENT_ME };
 
-  void STDMETHODCALLTYPE SetMarkerInt(const WCHAR *label, int data) override {
-    // no-op
-  };
+  void STDMETHODCALLTYPE SetMarkerInt(const WCHAR *label, int data) override { IMPLEMENT_ME };
 
-  void STDMETHODCALLTYPE BeginEventInt(const WCHAR *label, int data) override {
-    // no-op
-  };
+  void STDMETHODCALLTYPE BeginEventInt(const WCHAR *label, int data) override { IMPLEMENT_ME };
 
-  void STDMETHODCALLTYPE EndEvent() override {
-    // no-op
-  };
+  void STDMETHODCALLTYPE EndEvent() override { IMPLEMENT_ME };
 
 #pragma endregion
 
 #pragma region 11.3
+
+  void STDMETHODCALLTYPE
+  Flush1(D3D11_CONTEXT_TYPE type, HANDLE event) override {
+    IMPLEMENT_ME;
+  }
 
   void STDMETHODCALLTYPE
   SetHardwareProtectionState(WINBOOL enable) override {
@@ -3246,20 +3280,57 @@ public:
     bool dirty_cbuffer = ShaderStage.ConstantBuffers.any_dirty_masked(reflection->ConstantBufferSlotMask);
     bool dirty_sampler = ShaderStage.Samplers.any_dirty_masked(reflection->SamplerSlotMask);
     bool dirty_srv = ShaderStage.SRVs.any_dirty_masked(reflection->SRVSlotMaskHi, reflection->SRVSlotMaskLo);
-    bool uav_bound = UAVBindingSet.any_bound_masked(reflection->UAVSlotMask);
-    if (!dirty_cbuffer && !dirty_sampler && !dirty_srv && !uav_bound)
+    bool dirty_uav = UAVBindingSet.any_dirty_masked(reflection->UAVSlotMask);
+    if (!dirty_cbuffer && !dirty_sampler && !dirty_srv && !dirty_uav)
       return;
 
     if (reflection->NumConstantBuffers && dirty_cbuffer) {
       auto ConstantBufferCount = reflection->NumConstantBuffers;
       auto offset = PreAllocateArgumentBuffer(ConstantBufferCount << 3, 32);
+#if defined(__i386__)  /* madeira-bcd: 32-bit (i386) builds only, as the fork shipped it */
+      /* madeira-bcd: short constant buffers -- a bound buffer shorter than the
+       * shader's dcl_constantbuffer gets a zero-padded copy in the argument
+       * buffer (see tools/patch-dxmt-cb-short.py). */
+      std::array<uint32_t, 28> short_cb{};
+      uint32_t short_mask = 0;
+      {
+        auto cbinfo = managed_shader->constant_buffers_info();
+        const uint16_t *decl = managed_shader->cb_declared_vec4();
+        for (unsigned i = 0; i < ConstantBufferCount; i++) {
+          unsigned slot = cbinfo[i].SM50BindingSlot;
+          if (slot >= 14 || !decl[slot] || !ShaderStage.ConstantBuffers.test_bound(slot))
+            continue;
+          auto &entry = ShaderStage.ConstantBuffers.at(slot);
+          if (entry.NumConstants >= decl[slot])
+            continue;
+          uint32_t bytes = uint32_t(decl[slot]) << 4;
+          short_cb[2 * slot] = uint32_t(PreAllocateArgumentBuffer(bytes, 256)) + 1;
+          short_cb[2 * slot + 1] = bytes;
+          short_mask |= 1u << slot;
+          static unsigned madeira_cb_short_n;
+          if (++madeira_cb_short_n <= 24 || (madeira_cb_short_n & 0xffff) == 0)
+            WARN("[cb-short] madeira-bcd #", madeira_cb_short_n, " stage=", unsigned(stage), " cb", slot,
+                 " declared=", decl[slot], " vec4 bound=", entry.NumConstants, " vec4 shader=",
+                 managed_shader->sha1().string().substr(0, 16), " -> zero-padded copy");
+        }
+      }
+      EmitST([=, cb = managed_shader->constant_buffers_info()](ArgumentEncodingContext &enc) {
+        enc.encodeConstantBuffers<stage, kind>(reflection, cb, offset, short_mask ? short_cb.data() : nullptr);
+      });
+      ShaderStage.ConstantBuffers.clear_dirty();
+      /* the copy is a snapshot: take a fresh one for every draw */
+      for (unsigned slot = 0; slot < 14; slot++)
+        if (short_mask & (1u << slot))
+          ShaderStage.ConstantBuffers.set_dirty(slot);
+#else
       EmitST([=, cb = managed_shader->constant_buffers_info()](ArgumentEncodingContext &enc) {
         enc.encodeConstantBuffers<stage, kind>(reflection, cb, offset);
       });
       ShaderStage.ConstantBuffers.clear_dirty();
+#endif
     }
 
-    if (reflection->NumArguments && (dirty_sampler || dirty_srv || uav_bound)) {
+    if (reflection->NumArguments && (dirty_sampler || dirty_srv || dirty_uav)) {
       auto ArgumentTableQwords = reflection->ArgumentTableQwords;
       auto offset = PreAllocateArgumentBuffer(ArgumentTableQwords << 3, 32);
       EmitST([=, arg = managed_shader->arguments_info()](ArgumentEncodingContext &enc) {
@@ -3309,7 +3380,7 @@ public:
   Idle -> ComputeEncoderActive
   Idle -> (Upload|Readback)BlitEncoderActive
   RenderEncoderActive <-> RenderPipelineReady
-  ComputeEncoderActive <-> ComputePipelineReady
+  ComputeEncoderActive <-> CoputePipelineReady
   */
   enum class CommandBufferState {
     Idle,
@@ -3428,7 +3499,7 @@ public:
           pConstantBuffer->GetDesc(&desc);
           entry.NumConstants = desc.ByteWidth >> 4;
         }
-        entry.Buffer = GetResourceCommon(pConstantBuffer);
+        entry.Buffer = reinterpret_cast<D3D11ResourceCommon *>(pConstantBuffer);
         EmitST([=, buffer = entry.Buffer->buffer(), offset = entry.FirstConstant << 4](ArgumentEncodingContext &enc
              ) mutable { enc.bindConstantBuffer<Stage>(slot, offset, forward_rc(buffer)); });
       } else {
@@ -3470,55 +3541,6 @@ public:
   }
 
   template <PipelineStage Stage>
-  bool
-  ValidateSRVHazard(D3D11ShaderResourceView *pView) {
-    if (pView->hazardsFree())
-      return true;
-
-    /**
-    At the moment, Graphics and Compute handles hazard tracking separately
-    This might be not enough per D3D11 spec
-    */
-
-    if constexpr (Stage == PipelineStage::Compute) {
-      for (const auto &[Slot, Bound] : state_.ComputeStageUAV.UAVs) {
-        if (CheckOverlap(Bound.View.ptr(), pView))
-          return false;
-      }
-      return true;
-    } else {
-      // RTV
-      for (unsigned Slot = 0; Slot < state_.OutputMerger.NumRTVs; Slot++) {
-        if (state_.OutputMerger.RTVs[Slot] && CheckOverlap(state_.OutputMerger.RTVs[Slot].ptr(), pView))
-          return false;
-      }
-
-      // DSV
-      if (state_.OutputMerger.DSV && CheckOverlap(state_.OutputMerger.DSV.ptr(), pView))
-        return false;
-
-      if (pView->bindFlags() & D3D11_BIND_UNORDERED_ACCESS) {
-        // UAV
-        for (unsigned Slot = state_.OutputMerger.NumRTVs; Slot < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; Slot++) {
-          if (state_.OutputMerger.UAVs.test_bound(Slot) &&
-              CheckOverlap(state_.OutputMerger.UAVs[Slot].View.ptr(), pView)) {
-            return false;
-          }
-        }
-      } else if (pView->bindFlags() & D3D11_BIND_STREAM_OUTPUT) {
-        // SO
-        for (unsigned Slot = 0; Slot < 4; Slot++) {
-          if (state_.StreamOutput.Targets.test_bound(Slot) &&
-              CheckOverlap(state_.StreamOutput.Targets[Slot].Buffer.ptr(), pView))
-            return false;
-        }
-      }
-
-      return true;
-    }
-  }
-
-  template <PipelineStage Stage>
   void
   SetShaderResource(UINT StartSlot, UINT NumViews, ID3D11ShaderResourceView *const *ppShaderResourceViews) {
     std::lock_guard<mutex_t> lock(mutex);
@@ -3527,9 +3549,9 @@ public:
     auto &ShaderStage = state_.ShaderStages[Stage];
     for (unsigned slot = StartSlot; slot < StartSlot + NumViews; slot++) {
       auto pView = static_cast<D3D11ShaderResourceView *>(ppShaderResourceViews[slot - StartSlot]);
-      if (pView && ValidateSRVHazard<Stage>(pView)) {
+      if (pView) {
         bool replaced = false;
-        auto &entry = ShaderStage.SRVs.bind(slot, {pView}, replaced, !pView->hazardsFree());
+        auto &entry = ShaderStage.SRVs.bind(slot, {pView}, replaced);
         if (!replaced)
           continue;
         entry.SRV = pView;
@@ -3623,7 +3645,7 @@ public:
       if (!counter.ptr())
         return;
       /* TODO: suballocate uav counter */
-      auto new_counter = counter->allocate(BufferAllocationFlag::GpuManaged | BufferAllocationFlag::NoTracking);
+      auto new_counter = counter->allocate(BufferAllocationFlag::GpuManaged, "ctx_impl:counter");
       new_counter->updateContents(0, &value, 4);
       new_counter->buffer().didModifyRange(0, 4);
       auto old = counter->rename(std::move(new_counter));
@@ -3631,42 +3653,72 @@ public:
     });
   }
 
+  template <PipelineStage Stage>
+  void
+  SetUnorderedAccessView(
+      UINT StartSlot, UINT NumUAVs, ID3D11UnorderedAccessView *const *ppUnorderedAccessViews,
+      const UINT *pUAVInitialCounts
+  ) {
+    auto &binding_set = Stage == PipelineStage::Compute ? state_.ComputeStageUAV.UAVs : state_.OutputMerger.UAVs;
+
+    // std::erase_if(state_.ComputeStageUAV.UAVs, [&](const auto &item) -> bool
+    // {
+    //   auto &[slot, bound_uav] = item;
+    //   if (slot < StartSlot || slot >= (StartSlot + NumUAVs))
+    //     return false;
+    //   for (auto i = 0u; i < NumUAVs; i++) {
+    //     if (auto uav = static_cast<MTLD3D11UnorderedAccessView *>(
+    //             ppUnorderedAccessViews[i])) {
+    //       // if (bound_uav.View->GetViewRange().CheckOverlap(
+    //       //         uav->GetViewRange())) {
+    //       //   return true;
+    //       // }
+    //     }
+    //   }
+    //   return false;
+    // });
+
+    for (unsigned slot = StartSlot; slot < StartSlot + NumUAVs; slot++) {
+      auto pUAV = static_cast<D3D11UnorderedAccessView*>(ppUnorderedAccessViews[slot - StartSlot]);
+      auto InitialCount = pUAVInitialCounts ? pUAVInitialCounts[slot - StartSlot] : ~0u;
+      if (pUAV) {
+        bool replaced = false;
+        auto &entry = binding_set.bind(slot, {pUAV}, replaced);
+        if (InitialCount != ~0u) {
+          UpdateUAVCounter(pUAV, InitialCount);
+        }
+        if (!replaced) {
+          continue;
+        }
+        entry.View = pUAV;
+        if (auto buffer = pUAV->buffer()) {
+          EmitST([=, buffer = std::move(buffer), viewId = pUAV->viewId(), counter = pUAV->counter(),
+                slice = pUAV->bufferSlice()](ArgumentEncodingContext &enc) mutable {
+            enc.bindOutputBuffer<Stage>(slot, forward_rc(buffer), viewId, forward_rc(counter), slice);
+          });
+        } else {
+          EmitST([=, texture = pUAV->texture(), viewId = pUAV->viewId()](ArgumentEncodingContext &enc) mutable {
+            enc.bindOutputTexture<Stage>(slot, forward_rc(texture), viewId);
+          });
+        }
+        // FIXME: resolve srv hazard: unbind any cs srv that share the resource
+        // std::erase_if(state_.ShaderStages[5].SRVs,
+        //               [&](const auto &item) -> bool {
+        //                 // auto &[slot, bound_srv] = item;
+        //                 // if srv conflict with uav, return true
+        //                 return false;
+        //               });
+      } else {
+        if (binding_set.unbind(slot)) {
+          EmitST([=](ArgumentEncodingContext &enc) { enc.bindOutputBuffer<Stage>(slot, {}, 0, {}, {}); });
+        }
+      }
+    }
+  }
+
 #pragma endregion
 
 #pragma region InputAssembler
-
-  bool
-  ValidateIAHazard(D3D11ResourceCommon *pBuffer) {
-    if (pBuffer->hazardsFree())
-      return true;
-
-    /**
-    At the moment, Graphics and Compute handles hazard tracking separately
-    This might be not enough per D3D11 spec
-
-    RTV and DSV unchecked because they can't be buffer
-    */
-
-    if (pBuffer->bindFlags() & D3D11_BIND_UNORDERED_ACCESS) {
-      // UAV
-      for (unsigned Slot = state_.OutputMerger.MinUAVBinding; Slot < state_.OutputMerger.MaxUAVBinding; Slot++) {
-        if (state_.OutputMerger.UAVs.test_bound(Slot) &&
-            CheckOverlap(state_.OutputMerger.UAVs[Slot].View.ptr(), pBuffer)) {
-          return false;
-        }
-      }
-    } else if (pBuffer->bindFlags() & D3D11_BIND_STREAM_OUTPUT) {
-      // SO
-      for (unsigned Slot = 0; Slot < 4; Slot++) {
-        if (state_.StreamOutput.Targets.test_bound(Slot) &&
-            CheckOverlap(state_.StreamOutput.Targets[Slot].Buffer.ptr(), pBuffer))
-          return false;
-      }
-    }
-
-    return true;
-  }
-
   void
   SetVertexBuffers(
       UINT StartSlot, UINT NumBuffers, ID3D11Buffer *const *ppVertexBuffers, const UINT *pStrides, const UINT *pOffsets
@@ -3675,10 +3727,29 @@ public:
 
     auto &VertexBuffers = state_.InputAssembler.VertexBuffers;
     for (unsigned slot = StartSlot; slot < StartSlot + NumBuffers; slot++) {
-      auto pVertexBuffer = GetResourceCommon(ppVertexBuffers[slot - StartSlot]);
-      if (pVertexBuffer && (pVertexBuffer->bindFlags() & D3D11_BIND_VERTEX_BUFFER) && ValidateIAHazard(pVertexBuffer)) {
+      auto pVertexBuffer = ppVertexBuffers[slot - StartSlot];
+      if (pVertexBuffer) {
+#if defined(__i386__)  /* madeira-bcd: 32-bit (i386) builds only, as the fork shipped it */
+        /* madeira-bcd: byte-aligned vertex fetch -- census of bindings the GPU
+         * cannot fetch 32-bit elements from at their natural alignment. */
+        {
+          static unsigned madeira_vb_total, madeira_vb_odd_off, madeira_vb_odd_stride;
+          UINT o = pOffsets ? pOffsets[slot - StartSlot] : 0, st = pStrides ? pStrides[slot - StartSlot] : 0;
+          madeira_vb_total++;
+          if (o & 3) {
+            if (++madeira_vb_odd_off <= 6 || (madeira_vb_odd_off & 0xffff) == 0)
+              WARN("[vb-align] madeira-bcd slot ", slot, " offset ", o, " (not 4-aligned) stride ", st,
+                   " -- #", madeira_vb_odd_off, " of ", madeira_vb_total, " bindings");
+          }
+          if (st & 3) {
+            if (++madeira_vb_odd_stride <= 6 || (madeira_vb_odd_stride & 0xffff) == 0)
+              WARN("[vb-align] madeira-bcd slot ", slot, " stride ", st, " (not 4-aligned) offset ", o,
+                   " -- #", madeira_vb_odd_stride, " of ", madeira_vb_total, " bindings");
+          }
+        }
+#endif
         bool replaced = false;
-        auto &entry = VertexBuffers.bind(slot, {pVertexBuffer}, replaced, !pVertexBuffer->hazardsFree());
+        auto &entry = VertexBuffers.bind(slot, {pVertexBuffer}, replaced);
         if (!replaced) {
           if (pStrides && pStrides[slot - StartSlot] != entry.Stride) {
             VertexBuffers.set_dirty(slot);
@@ -3706,7 +3777,7 @@ public:
           ERR("SetVertexBuffers: offset is null");
           entry.Stride = 0;
         }
-        entry.Buffer = pVertexBuffer;
+        entry.Buffer = reinterpret_cast<D3D11ResourceCommon *>(pVertexBuffer);
           EmitST([=, buffer = entry.Buffer->buffer(), offset = entry.Offset,
                 stride = entry.Stride](ArgumentEncodingContext &enc) mutable {
             enc.bindVertexBuffer(slot, offset, stride, forward_rc(buffer));
@@ -3777,8 +3848,8 @@ public:
         UseCopySource(staging_src);
         EmitOP([dst_ = std::move(staging_dst), src_ = std::move(staging_src), DstX,
                 SrcX = SrcBox.left, Size = SrcBox.right - SrcBox.left](ArgumentEncodingContext& enc) {
-          auto [src, src_offset] = enc.access(src_->buffer(), SrcX, Size, ResourceAccess::Read);
-          auto [dst, dst_offset] = enc.access(dst_->buffer(), DstX, Size, ResourceAccess::Write);
+          auto [src, src_offset] = enc.access(src_->buffer(), SrcX, Size, DXMT_ENCODER_RESOURCE_ACESS_READ);
+          auto [dst, dst_offset] = enc.access(dst_->buffer(), DstX, Size, DXMT_ENCODER_RESOURCE_ACESS_WRITE);
           auto &cmd = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
           cmd.type = WMTBlitCommandCopyFromBufferToBuffer;
           cmd.copy_length = Size;
@@ -3788,13 +3859,13 @@ public:
           cmd.dst_offset = DstX + dst_offset;
         });
         promote_flush = true;
-      } else if (auto src = GetResourceCommon(pSrcResource)) {
+      } else if (auto src = reinterpret_cast<D3D11ResourceCommon *>(pSrcResource)) {
         // copy from device to staging
         SwitchToBlitEncoder(CommandBufferState::ReadbackBlitEncoderActive);
         UseCopyDestination(staging_dst);
         EmitOP([src_ = src->buffer(), dst_ = std::move(staging_dst), DstX, SrcBox](ArgumentEncodingContext &enc) {
-          auto [src, src_offset] = enc.access(src_, SrcBox.left, SrcBox.right - SrcBox.left, ResourceAccess::Read);
-          auto [dst, dst_offset] = enc.access(dst_->buffer(), DstX, SrcBox.right - SrcBox.left, ResourceAccess::Write);
+          auto [src, src_offset] = enc.access(src_, SrcBox.left, SrcBox.right - SrcBox.left, DXMT_ENCODER_RESOURCE_ACESS_READ);
+          auto [dst, dst_offset] = enc.access(dst_->buffer(), DstX, SrcBox.right - SrcBox.left, DXMT_ENCODER_RESOURCE_ACESS_WRITE);
           auto &cmd = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
           cmd.type = WMTBlitCommandCopyFromBufferToBuffer;
           cmd.copy_length = SrcBox.right - SrcBox.left;
@@ -3805,15 +3876,15 @@ public:
         });
         promote_flush = true;
       } else {
-        UNREACHABLE
+        UNIMPLEMENTED("todo");
       }
-    } else if (auto dst = GetResourceCommon(pDstResource)) {
+    } else if (auto dst = reinterpret_cast<D3D11ResourceCommon *>(pDstResource)) {
       if (auto staging_src = GetStagingResource(pSrcResource, SrcSubresource)) {
         SwitchToBlitEncoder(CommandBufferState::UpdateBlitEncoderActive);
         UseCopySource(staging_src);
         EmitOP([dst_ = dst->buffer(), src_ = std::move(staging_src), DstX, SrcBox](ArgumentEncodingContext &enc) {
-          auto [src, src_offset] = enc.access(src_->buffer(), SrcBox.left, SrcBox.right - SrcBox.left, ResourceAccess::Read);
-          auto [dst, dst_offset] = enc.access(dst_, DstX, SrcBox.right - SrcBox.left, ResourceAccess::Write);
+          auto [src, src_offset] = enc.access(src_->buffer(), SrcBox.left, SrcBox.right - SrcBox.left, DXMT_ENCODER_RESOURCE_ACESS_READ);
+          auto [dst, dst_offset] = enc.access(dst_, DstX, SrcBox.right - SrcBox.left, DXMT_ENCODER_RESOURCE_ACESS_WRITE);
           auto &cmd = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
           cmd.type = WMTBlitCommandCopyFromBufferToBuffer;
           cmd.copy_length = SrcBox.right - SrcBox.left;
@@ -3822,13 +3893,13 @@ public:
           cmd.dst = dst->buffer();;
           cmd.dst_offset = DstX + dst_offset;
         });
-      } else if (auto src = GetResourceCommon(pSrcResource)) {
+      } else if (auto src = reinterpret_cast<D3D11ResourceCommon *>(pSrcResource)) {
         // on-device copy
         SwitchToBlitEncoder(CommandBufferState::BlitEncoderActive);
         EmitOP([dst_ = dst->buffer(), src_ = src->buffer(), DstX,
                                SrcBox](ArgumentEncodingContext& enc) {
-          auto [src, src_offset] = enc.access(src_, SrcBox.left, SrcBox.right - SrcBox.left, ResourceAccess::Read);
-          auto [dst, dst_offset] = enc.access(dst_, DstX, SrcBox.right - SrcBox.left, ResourceAccess::Write);
+          auto [src, src_offset] = enc.access(src_, SrcBox.left, SrcBox.right - SrcBox.left, DXMT_ENCODER_RESOURCE_ACESS_READ);
+          auto [dst, dst_offset] = enc.access(dst_, DstX, SrcBox.right - SrcBox.left, DXMT_ENCODER_RESOURCE_ACESS_WRITE);
           auto &cmd = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
           cmd.type = WMTBlitCommandCopyFromBufferToBuffer;
           cmd.copy_length = SrcBox.right - SrcBox.left;
@@ -3838,10 +3909,10 @@ public:
           cmd.dst_offset = DstX + dst_offset;
         });
       } else {
-        UNREACHABLE
+        UNIMPLEMENTED("todo");
       }
     } else {
-      UNREACHABLE
+      UNIMPLEMENTED("todo");
     }
   }
 
@@ -3849,6 +3920,68 @@ public:
   CopyTexture(TextureCopyCommand &&cmd) {
     if (cmd.Invalid)
       return;
+
+    /* ml746: TRANSLATE MIP INDICES THROUGH EACH TEXTURE'S OWN CLAMP.
+     *
+     * TextureCopyCommand derives MipLevel from the LOGICAL descriptor, which a
+     * clamp deliberately leaves at full mip count, so an unclamped copy targets
+     * the wrong physical level. Source and destination are translated
+     * INDEPENDENTLY and a differing bias is NOT an error: physical mip L-b has
+     * dimensions (base >> b) >> (L-b) == base >> L, i.e. exactly logical mip L,
+     * so a bias-0 texture can validly copy its logical mip 3 into a bias-2
+     * texture's physical mip 1 with no rescaling. cmd.SrcSize/DstOrigin come
+     * from those same logical extents and therefore stay correct.
+     *
+     * Staging resources are never clamped; GetTexture() returns null for them,
+     * so they take bias 0, which is what we want. Drop only when a requested
+     * logical level sits below its own texture's bias -- it does not exist. */
+    {
+      uint32_t src_bias = 0, dst_bias = 0;
+      if (auto t = GetTexture(cmd.pSrc)) src_bias = t->mipBias();
+      if (auto t = GetTexture(cmd.pDst)) dst_bias = t->mipBias();
+      if (src_bias || dst_bias) {
+        if (cmd.Src.MipLevel < src_bias || cmd.Dst.MipLevel < dst_bias) {
+          g_cp_dropped.fetch_add(1, std::memory_order_relaxed);
+          /* ml1247: the destination level EXISTS but the source level was clamped
+           * away -- that destination mip is never filled and stays zero.
+           * ml1252: remember it, so sampling steps past it and the next upload
+           * of the level above refills it (see UpdateTexture). */
+          if (cmd.Dst.MipLevel >= dst_bias) {
+            g_cp_lost.fetch_add(1, std::memory_order_relaxed);
+            if (auto t = GetTexture(cmd.pDst)) {
+              t->markLevelLost(cmd.Dst.MipLevel - dst_bias);
+              t->noteLevelWritten(cmd.Dst.MipLevel - dst_bias);   /* ml1256 */
+            }
+          }
+          return;
+        }
+        cmd.Src.MipLevel -= src_bias;
+        cmd.Dst.MipLevel -= dst_bias;
+        g_cp_xlated.fetch_add(1, std::memory_order_relaxed);
+        /* ml1252/ml1253: an empty level copied is still empty -- carry the mark
+         * across, or pool moves launder a lost level into a "filled" one. */
+        if (auto t = GetTexture(cmd.pDst)) {
+          auto s_ = GetTexture(cmd.pSrc);
+          t->noteLevelWritten(cmd.Dst.MipLevel);   /* ml1256 */
+          if (s_ && ((s_->lostLevels() >> cmd.Src.MipLevel) & 1u))
+            t->markLevelLost(cmd.Dst.MipLevel);
+          else
+            t->markLevelFilled(cmd.Dst.MipLevel);
+        }
+      }
+    }
+
+    /* Classify the resource path so the counters say which shapes actually
+     * occur; the failure modes are not the same for each. */
+    {
+      const bool sd = !!GetStagingResource(cmd.pDst, cmd.DstSubresource);
+      const bool ss = !!GetStagingResource(cmd.pSrc, cmd.SrcSubresource);
+      if (sd && ss)       g_cp_stg_stg.fetch_add(1, std::memory_order_relaxed);
+      else if (sd)        g_cp_tex_stg.fetch_add(1, std::memory_order_relaxed);
+      else if (ss)        g_cp_stg_tex.fetch_add(1, std::memory_order_relaxed);
+      else                g_cp_tex_tex.fetch_add(1, std::memory_order_relaxed);
+    }
+
     if ((cmd.SrcFormat.Flag & MTL_DXGI_FORMAT_BC) != (cmd.DstFormat.Flag & MTL_DXGI_FORMAT_BC)) {
       if (cmd.SrcFormat.Flag & MTL_DXGI_FORMAT_BC) {
         return CopyTextureFromCompressed(std::move(cmd));
@@ -3868,8 +4001,8 @@ public:
         UseCopySource(staging_src);
         EmitOP([dst_ = std::move(staging_dst), src_ = std::move(staging_src),
                 cmd = std::move(cmd)](ArgumentEncodingContext &enc) {
-          auto [src, src_sub_offset] = enc.access(src_->buffer(), 0, src_->length, ResourceAccess::Read);
-          auto [dst, dst_sub_offset] = enc.access(dst_->buffer(), 0, dst_->length, ResourceAccess::Write);
+          auto [src, src_sub_offset] = enc.access(src_->buffer(), 0, src_->length, DXMT_ENCODER_RESOURCE_ACESS_READ);
+          auto [dst, dst_sub_offset] = enc.access(dst_->buffer(), 0, dst_->length, DXMT_ENCODER_RESOURCE_ACESS_WRITE);
           if (cmd.SrcFormat.Flag & MTL_DXGI_FORMAT_BC) {
             ERR("copy between staging BC texture");
             return;
@@ -3911,8 +4044,8 @@ public:
         UseCopyDestination(staging_dst);
         EmitOP([src_ = std::move(src), dst_ = std::move(staging_dst),
               cmd = std::move(cmd)](ArgumentEncodingContext &enc) {
-          auto src = enc.access(src_, cmd.Src.MipLevel, cmd.Src.ArraySlice, ResourceAccess::Read);
-          auto [dst, dst_offset] = enc.access(dst_->buffer(), 0, dst_->length, ResourceAccess::Write);
+          auto src = enc.access(src_, cmd.Src.MipLevel, cmd.Src.ArraySlice, DXMT_ENCODER_RESOURCE_ACESS_READ);
+          auto [dst, dst_offset] = enc.access(dst_->buffer(), 0, dst_->length, DXMT_ENCODER_RESOURCE_ACESS_WRITE);
           auto offset = cmd.DstOrigin.z * dst_->bytesPerImage + cmd.DstOrigin.y * dst_->bytesPerRow +
                         cmd.DstOrigin.x * cmd.DstFormat.BytesPerTexel;
           auto &cmd_cpbuf = enc.encodeBlitCommand<wmtcmd_blit_copy_from_texture_to_buffer>();
@@ -3945,13 +4078,80 @@ public:
           });
           return;
         }
+        /* ml747: BC STAGING SOURCE -> PHYSICALLY-UNCOMPRESSED TEXTURE: DECODE.
+         *
+         * Staging resources are never remapped, so they hold compressed BLOCK
+         * bytes, while on a GPU without BC the destination texture physically
+         * is RGBA8/RG8. The blit below computes a block offset and block pitch
+         * and writes those bytes straight in -- the ml743 defect, in the copy
+         * path. Mip translation alone cannot repair it.
+         *
+         * ml746 guarded and counted this instead of decoding, on the reasoning
+         * that the census reports Map=0 so the shape might not occur. It does:
+         * the guard fired 298 times, exactly equal to every staging->texture
+         * copy, so all of them wrote nothing and left those regions blank.
+         * Map=0 only says the title never CPU-MAPS a BC texture; it can still
+         * fill staging by other means. Decode for real.
+         *
+         * The read is CPU-side at CALL time, matching the UpdateSubresource
+         * path, which is correct when staging was filled by the CPU before the
+         * copy. Content produced by a GPU readback into staging would not be
+         * ready here -- that shape is not known to occur and would need the
+         * decode moved onto the GPU timeline. */
+        if ((cmd.SrcFormat.Flag & MTL_DXGI_FORMAT_BC) &&
+            !device->GetMTLDevice().supportsBCTextureCompression()) {
+          const int bc_kind = bc_decode_kind(cmd.SrcFormat.PixelFormat);
+          const void *base = staging_src->mappedImmediateMemory();
+          if (!bc_kind || !base || cmd.SrcSize.depth != 1 ||
+              !cmd.SrcSize.width || !cmd.SrcSize.height) {
+            g_cp_bc_stg_unsupported.fetch_add(1, std::memory_order_relaxed);
+            return;
+          }
+          const uint32_t tsz = bc_decode_texel_size(bc_kind);
+          const size_t dec_pitch = (size_t)cmd.SrcSize.width * tsz;
+          const size_t dec_slice = dec_pitch * cmd.SrcSize.height;
+          std::unique_ptr<uint8_t[]> dec(new (std::nothrow) uint8_t[dec_slice]);
+          if (!dec) {
+            g_cp_bc_stg_fail.fetch_add(1, std::memory_order_relaxed);
+            return;
+          }
+          /* Block coordinates, exactly as the untranslated path computed them. */
+          const size_t src_off = (size_t)cmd.SrcOrigin.z * staging_src->bytesPerImage +
+                                 ((size_t)cmd.SrcOrigin.y >> 2) * staging_src->bytesPerRow +
+                                 ((size_t)cmd.SrcOrigin.x >> 2) * cmd.SrcFormat.BytesPerTexel;
+          bc_decode_image((const uint8_t *)base + src_off, staging_src->bytesPerRow,
+                          dec.get(), cmd.SrcSize.width, cmd.SrcSize.height, bc_kind);
+
+          SwitchToBlitEncoder(CommandBufferState::UpdateBlitEncoderActive);
+          auto [decoded_buffer, decoded_offset] = AllocateStagingBuffer(dec_slice, 16);
+          decoded_buffer.updateContents(decoded_offset, dec.get(), dec_slice);
+          EmitOP([dst_ = std::move(dst), decoded_buffer, decoded_offset, dec_pitch,
+                  dec_slice, cmd = std::move(cmd)](ArgumentEncodingContext &enc) {
+            auto dst_tex = enc.access(dst_, cmd.Dst.MipLevel, cmd.Dst.ArraySlice,
+                                      DXMT_ENCODER_RESOURCE_ACESS_WRITE);
+            auto &c = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_texture>();
+            c.type = WMTBlitCommandCopyFromBufferToTexture;
+            c.src = decoded_buffer;
+            c.src_offset = decoded_offset;
+            c.bytes_per_row = (uint32_t)dec_pitch;
+            c.bytes_per_image = (uint32_t)dec_slice;
+            c.size = cmd.SrcSize;
+            c.dst = dst_tex;
+            c.slice = cmd.Dst.ArraySlice;
+            c.level = cmd.Dst.MipLevel;
+            c.origin = cmd.DstOrigin;
+          });
+          g_cp_bc_stg_decoded.fetch_add(1, std::memory_order_relaxed);
+          return;
+        }
+
         // copy from staging to default
         SwitchToBlitEncoder(CommandBufferState::UpdateBlitEncoderActive);
         UseCopySource(staging_src);
         EmitOP([dst_ = std::move(dst), src_ =std::move(staging_src),
               cmd = std::move(cmd)](ArgumentEncodingContext &enc) {
-          auto [src, src_offset] = enc.access(src_->buffer(), 0, src_->length, ResourceAccess::Read);
-          auto dst = enc.access(dst_, cmd.Dst.MipLevel, cmd.Dst.ArraySlice, ResourceAccess::Write);
+          auto [src, src_offset] = enc.access(src_->buffer(), 0, src_->length, DXMT_ENCODER_RESOURCE_ACESS_READ);
+          auto dst = enc.access(dst_, cmd.Dst.MipLevel, cmd.Dst.ArraySlice, DXMT_ENCODER_RESOURCE_ACESS_WRITE);
           uint32_t offset;
           if (cmd.SrcFormat.Flag & MTL_DXGI_FORMAT_BC) {
             offset = cmd.SrcOrigin.z * src_->bytesPerImage + (cmd.SrcOrigin.y >> 2) * src_->bytesPerRow +
@@ -3978,8 +4178,8 @@ public:
         EmitOP([dst_ = std::move(dst), src_ = std::move(src), cmd = std::move(cmd)](ArgumentEncodingContext &enc) {
           auto src_format = src_->pixelFormat();
           auto dst_format = dst_->pixelFormat();
-          auto src = enc.access(src_, cmd.Src.MipLevel, cmd.Src.ArraySlice, ResourceAccess::Read);
-          auto dst = enc.access(dst_, cmd.Dst.MipLevel, cmd.Dst.ArraySlice, ResourceAccess::Write);
+          auto src = enc.access(src_, cmd.Src.MipLevel, cmd.Src.ArraySlice, DXMT_ENCODER_RESOURCE_ACESS_READ);
+          auto dst = enc.access(dst_, cmd.Dst.MipLevel, cmd.Dst.ArraySlice, DXMT_ENCODER_RESOURCE_ACESS_WRITE);
           if (Forget_sRGB(dst_format) != Forget_sRGB(src_format)) {
 
             // bitcast, using a temporary buffer
@@ -4042,17 +4242,17 @@ public:
   void
   CopyTextureFromCompressed(TextureCopyCommand &&cmd) {
     if (auto staging_dst = GetStagingResource(cmd.pDst, cmd.DstSubresource)) {
-      UNIMPLEMENTED("copy texture: from compressed to staging");
+      IMPLEMENT_ME
     } else if (auto dst = GetTexture(cmd.pDst)) {
       if (auto staging_src = GetStagingResource(cmd.pSrc, cmd.SrcSubresource)) {
         // copy from staging to default
-        UNIMPLEMENTED("copy texture: from compressed staging to default");
+        UNIMPLEMENTED("copy from compressed staging to default");
       } else if (auto src = GetTexture(cmd.pSrc)) {
         // on-device copy
         SwitchToBlitEncoder(CommandBufferState::BlitEncoderActive);
         EmitOP([dst_ = std::move(dst), src_ = std::move(src), cmd = std::move(cmd)](ArgumentEncodingContext &enc) {
-          auto src = enc.access(src_, cmd.Src.MipLevel, cmd.Src.ArraySlice, ResourceAccess::Read);
-          auto dst = enc.access(dst_, cmd.Dst.MipLevel, cmd.Dst.ArraySlice, ResourceAccess::Write);
+          auto src = enc.access(src_, cmd.Src.MipLevel, cmd.Src.ArraySlice, DXMT_ENCODER_RESOURCE_ACESS_READ);
+          auto dst = enc.access(dst_, cmd.Dst.MipLevel, cmd.Dst.ArraySlice, DXMT_ENCODER_RESOURCE_ACESS_WRITE);
           auto block_w = (align(cmd.SrcSize.width, 4u) >> 2);
           auto block_h = (align(cmd.SrcSize.height, 4u) >> 2);
           auto bytes_per_row = block_w * cmd.SrcFormat.BytesPerTexel;
@@ -4093,17 +4293,17 @@ public:
   void
   CopyTextureToCompressed(TextureCopyCommand &&cmd) {
     if (auto staging_dst = GetStagingResource(cmd.pDst, cmd.DstSubresource)) {
-      UNIMPLEMENTED("copy texture: copy to compressed staging");
+      IMPLEMENT_ME
     } else if (auto dst = GetTexture(cmd.pDst)) {
       if (auto staging_src = GetStagingResource(cmd.pSrc, cmd.SrcSubresource)) {
         // copy from staging to default
-        UNIMPLEMENTED("copy texture: from staging to compressed default");
+        UNIMPLEMENTED("copy from staging to compressed default");
       } else if (auto src = GetTexture(cmd.pSrc)) {
         // on-device copy
         SwitchToBlitEncoder(CommandBufferState::BlitEncoderActive);
         EmitOP([dst_ = std::move(dst), src_ = std::move(src), cmd = std::move(cmd)](ArgumentEncodingContext &enc) {
-          auto src = enc.access(src_, cmd.Src.MipLevel, cmd.Src.ArraySlice, ResourceAccess::Read);
-          auto dst = enc.access(dst_, cmd.Dst.MipLevel, cmd.Dst.ArraySlice, ResourceAccess::Write);
+          auto src = enc.access(src_, cmd.Src.MipLevel, cmd.Src.ArraySlice, DXMT_ENCODER_RESOURCE_ACESS_READ);
+          auto dst = enc.access(dst_, cmd.Dst.MipLevel, cmd.Dst.ArraySlice, DXMT_ENCODER_RESOURCE_ACESS_WRITE);
           auto bytes_per_row = cmd.SrcSize.width * cmd.SrcFormat.BytesPerTexel;
           auto bytes_per_image = cmd.SrcSize.height * bytes_per_row;
           auto [buffer, offset] = enc.allocateTempBuffer(bytes_per_image * cmd.SrcSize.depth, 256);
@@ -4145,6 +4345,95 @@ public:
     }
   }
 
+  /* ml1252/ml1253: REFILL LEVELS A CLAMPED COPY LOST.
+   *
+   * Metro 2033 Redux keeps a fixed pool of textures (1727 created, none ever
+   * freed) and changes a texture's resolution by copying its mip chain into a
+   * bigger pool slot one level down, then streaming the new top level from disk.
+   * Under mipClampBC the old slot's top level was clamped away, so the new slot's
+   * matching level -- usually its PHYSICAL TOP, the one everything close to the
+   * camera samples -- receives nothing: black ground under the player, a black
+   * opaque scope lens when aiming.
+   *
+   * `img` is a decoded (physical-format) w x h image of the level directly ABOVE
+   * `level`. While `level` is marked lost, box-filter 2x2 into it and upload;
+   * cascade down through consecutive lost levels. */
+  void
+  RefillLostLevels(const Rc<Texture> &tex, const uint8_t *img, uint32_t w, uint32_t h, int bc_kind, uint32_t level,
+                   uint32_t slice) {
+    if (!((tex->lostLevels() >> level) & 1u))
+      return;
+    const uint32_t tsz = bc_decode_texel_size(bc_kind);
+    const bool is_signed = bc_kind == 14 || bc_kind == 15;
+    std::unique_ptr<uint8_t[]> cur_owner;
+    const uint8_t *cur = img;
+    uint32_t cw = w, ch = h;
+    while (level < tex->mipLevelCount() && ((tex->lostLevels() >> level) & 1u)) {
+      const uint32_t nw = std::max(1u, cw >> 1), nh = std::max(1u, ch >> 1);
+      std::unique_ptr<uint8_t[]> next(new (std::nothrow) uint8_t[(size_t)nw * nh * tsz]);
+      if (!next)
+        break;
+      RefillBoxHalf(cur, cw, ch, next.get(), nw, nh, tsz, is_signed);
+      UploadRefillLevel(tex, next.get(), nw, nh, tsz, level, slice);
+      cur_owner = std::move(next);
+      cur = cur_owner.get();
+      cw = nw;
+      ch = nh;
+      level++;
+    }
+  }
+
+  /* ml1252: upload one refilled physical level and mark it filled */
+  void
+  UploadRefillLevel(const Rc<Texture> &tex, const uint8_t *data, uint32_t w, uint32_t h, uint32_t tsz, uint32_t level,
+                    uint32_t slice) {
+    const size_t nbytes = (size_t)w * h * tsz;
+    SwitchToBlitEncoder(CommandBufferState::UpdateBlitEncoderActive);
+    auto [rf_buffer, rf_offset] = AllocateStagingBuffer(nbytes, 16);
+    rf_buffer.updateContents(rf_offset, data, nbytes);
+    EmitOP([rf_buffer, rf_offset, tex, level, slice, w, h, tsz, nbytes](ArgumentEncodingContext &enc) {
+      auto texture = enc.access(tex, level, slice, DXMT_ENCODER_RESOURCE_ACESS_WRITE);
+      auto &c = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_texture>();
+      c.type = WMTBlitCommandCopyFromBufferToTexture;
+      c.src = rf_buffer;
+      c.src_offset = rf_offset;
+      c.bytes_per_row = w * tsz;
+      c.bytes_per_image = (uint32_t)nbytes;
+      c.size = {w, h, 1};
+      c.dst = texture;
+      c.slice = slice;
+      c.level = level;
+      c.origin = {0, 0, 0};
+    });
+    tex->markLevelFilled(level);
+    g_cp_refilled.fetch_add(1, std::memory_order_relaxed);
+  }
+
+  /* ml1256: upload the refills RefillWorker finished. Immediate context only,
+   * called at UpdateSubresource and Present. */
+  void
+  DrainRefills() {
+    if (!g_refill_done.load(std::memory_order_relaxed))
+      return;
+    std::vector<RefillJob> done;
+    RefillWorker::get().drain(done);
+    for (auto &j : done) {
+      const uint32_t tsz = bc_decode_texel_size(j.kind);
+      uint32_t w = std::max(1u, j.width >> 1), h = std::max(1u, j.height >> 1);
+      bool applied = false;
+      for (uint32_t l = 0; l < j.levels.size(); l++) {
+        /* the game wrote this level since the job was queued, or it is filled */
+        if (!((j.tex->lostLevels() >> l) & 1u) || j.tex->levelGen(l) != j.gen[l])
+          break;
+        UploadRefillLevel(j.tex, j.levels[l].data(), w, h, tsz, l, j.slice);
+        applied = true;
+        w = std::max(1u, w >> 1);
+        h = std::max(1u, h >> 1);
+      }
+      (applied ? g_perf.refill_applied : g_perf.refill_stale).fetch_add(1, std::memory_order_relaxed);
+    }
+  }
+
   void
   UpdateTexture(
       TextureUpdateCommand &&cmd, const void *pSrcData, UINT SrcRowPitch, UINT SrcDepthPitch, UINT CopyFlags
@@ -4154,7 +4443,133 @@ public:
 
     std::lock_guard<mutex_t> lock(mutex);
 
+    if constexpr (!requires(ContextInternalState &s) { s.current_cmdlist; })
+      DrainRefills();   /* ml1256 */
+
     if (auto dst = GetTexture(cmd.pDst)) {
+      /* ml745: TRANSLATE THE MIP INDEX THROUGH THE CLAMP.
+       *
+       * When a BC texture is clamped, the D3D-visible descriptor keeps its full
+       * mip count and only the Metal texture is smaller, so uploads still arrive
+       * with LOGICAL indices. Logical mip N has exactly the dimensions of
+       * physical mip N-bias, so extents, origins and pitches computed from the
+       * logical descriptor remain correct -- only the INDEX shifts. Levels above
+       * the bias no longer exist physically and are dropped; the clamped texture
+       * simply starts at what used to be mip `bias`.
+       *
+       * Without this every streamed update would land on the wrong mip, which is
+       * worse than not clamping at all. */
+      const uint32_t mip_bias = dst->mipBias();
+      if (mip_bias) {
+        if (cmd.Dst.MipLevel < mip_bias) {
+          g_bc_clamp_dropped.fetch_add(1, std::memory_order_relaxed);
+          /* ml1253: the level directly above the physical top has just arrived
+           * in full while the physical top is empty (a clamped copy lost it).
+           * Its 2x2 box filter IS the physical top: decode and refill. */
+          const int drop_kind = (cmd.DstFormat.Flag & MTL_DXGI_FORMAT_BC)
+                                    ? bc_decode_kind(cmd.DstFormat.PixelFormat) : 0;
+          const uint32_t lw = std::max(1u, (dst->width() << mip_bias) >> cmd.Dst.MipLevel);
+          const uint32_t lh = std::max(1u, (dst->height() << mip_bias) >> cmd.Dst.MipLevel);
+          if (cmd.Dst.MipLevel + 1 == mip_bias && (dst->lostLevels() & 1u) && drop_kind &&
+              cmd.DstSize.depth == 1 && cmd.DstOrigin.x == 0 && cmd.DstOrigin.y == 0 &&
+              cmd.DstSize.width == lw && cmd.DstSize.height == lh &&
+              !device->GetMTLDevice().supportsBCTextureCompression()) {
+            if constexpr (!requires(ContextInternalState &s) { s.current_cmdlist; }) {
+              static const bool async_refill = Config::getInstance().getOption<int>("d3d11.asyncRefill", 1) != 0;
+              if (async_refill) {   /* ml1256 */
+                PerfTimer _t{g_perf.refill_ns};
+                RefillJob job;
+                job.tex = dst;
+                job.slice = cmd.Dst.ArraySlice;
+                job.width = lw;
+                job.height = lh;
+                job.kind = drop_kind;
+                const size_t row = (size_t)((lw + 3) / 4) * ((drop_kind == 1 || drop_kind == 4 || drop_kind == 14) ? 8 : 16);
+                const uint32_t rows = (lh + 3) / 4;
+                job.blocks.resize(row * rows);
+                for (uint32_t r = 0; r < rows; r++)
+                  std::memcpy(job.blocks.data() + r * row, (const uint8_t *)pSrcData + (size_t)r * SrcRowPitch, row);
+                const uint32_t lost = dst->lostLevels();
+                for (uint32_t l = 0; l < 16 && ((lost >> l) & 1u); l++) {
+                  job.lost |= 1u << l;
+                  job.gen[l] = dst->levelGen(l);
+                }
+                job.bytes = job.blocks.size() + (size_t)(lw / 2) * (lh / 2) * bc_decode_texel_size(drop_kind) * 4 / 3;
+                (RefillWorker::get().submit(std::move(job)) ? g_perf.refill_queued : g_perf.refill_overbudget)
+                    .fetch_add(1, std::memory_order_relaxed);
+                return;
+              }
+            }
+            std::unique_ptr<uint8_t[]> top(
+                new (std::nothrow) uint8_t[(size_t)lw * lh * bc_decode_texel_size(drop_kind)]);
+            if (top) {
+              PerfTimer _t{g_perf.refill_ns};   /* ml1254 */
+              bc_decode_image((const uint8_t *)pSrcData, SrcRowPitch, top.get(), lw, lh, drop_kind);
+              RefillLostLevels(dst, top.get(), lw, lh, drop_kind, 0, cmd.Dst.ArraySlice);
+            }
+          }
+          return;
+        }
+        cmd.Dst.MipLevel -= mip_bias;
+        g_bc_clamp_xlated.fetch_add(1, std::memory_order_relaxed);
+      }
+
+      /* ml743: DECODE BC ON THE STREAMED PATH TOO.
+       *
+       * cmd.DstFormat comes from MTLQueryDXGIFormat() on the D3D format, so for a
+       * BC resource it describes BLOCKS -- block pitch, height/4 rows. But this
+       * GPU cannot sample BC, so the texture underneath was created with an
+       * uncompressed physical format by remap_unsupported_bc(). Staging block
+       * bytes and blitting them into that texture writes a block row as a single
+       * pixel row: content lands full width at quarter height, striped, which is
+       * exactly how a UE4 title's menu art rendered.
+       *
+       * Creation-time uploads already decode. Streamed ones did not, and streaming
+       * is the normal path -- that title issued 3,760 UpdateSubresource calls
+       * against 13 textures created with initial data.
+       *
+       * Decode into a temporary image and stage THAT, with the physical pitch and
+       * full row count. Only when the nominal format is BC and the physical one is
+       * not; anything else keeps the original path byte for byte. */
+      std::unique_ptr<uint8_t[]> bc_decoded;
+      /* The gate is a DEVICE CAPABILITY, not a format comparison. Texture objects
+       * here still record the BC format -- remap_unsupported_bc() runs deeper, in
+       * the Metal layer -- so comparing the texture's format against the command's
+       * finds them equal and never fires. This mirrors the creation-time path,
+       * which gates on !supportsBCTextureCompression() for exactly that reason. */
+      const int bc_kind = (cmd.DstFormat.Flag & MTL_DXGI_FORMAT_BC)
+                              ? bc_decode_kind(cmd.DstFormat.PixelFormat)
+                              : 0;
+      if (bc_kind && cmd.DstSize.depth == 1 &&
+          !device->GetMTLDevice().supportsBCTextureCompression() &&
+          cmd.DstSize.width && cmd.DstSize.height) {
+        const uint32_t tsz = bc_decode_texel_size(bc_kind);
+        const size_t dec_pitch = (size_t)cmd.DstSize.width * tsz;
+        const size_t dec_slice = dec_pitch * cmd.DstSize.height;
+        bc_decoded.reset(new (std::nothrow) uint8_t[dec_slice]);
+        if (!bc_decoded) {
+          /* ml744: FAIL SAFE. Falling through here would upload the raw block
+           * bytes into an uncompressed texture -- exactly the corruption this
+           * decode exists to prevent, reappearing only under memory pressure and
+           * therefore intermittently. With this title sitting near 3.9GB and
+           * textures up to 8160x8160, the allocation genuinely can fail. Skip the
+           * upload instead: a texture that keeps its previous contents is a far
+           * better failure than one filled with garbage. */
+          g_bc_stream_fail.fetch_add(1, std::memory_order_relaxed);
+          return;
+        }
+        {
+          PerfTimer _t{g_perf.decode_ns};   /* ml1254 */
+          bc_decode_image((const uint8_t *)pSrcData, SrcRowPitch, bc_decoded.get(),
+                          cmd.DstSize.width, cmd.DstSize.height, bc_kind);
+        }
+        pSrcData = bc_decoded.get();
+        SrcRowPitch = (UINT)dec_pitch;
+        SrcDepthPitch = (UINT)dec_slice;
+        cmd.EffectiveBytesPerRow = (uint32_t)dec_pitch;
+        cmd.EffectiveRows = cmd.DstSize.height;
+        g_bc_stream_ok[bc_kind & 15].fetch_add(1, std::memory_order_relaxed);
+      }
       auto bytes_per_depth_slice = cmd.EffectiveRows * cmd.EffectiveBytesPerRow;
       auto [staging_buffer, offset] = AllocateStagingBuffer(bytes_per_depth_slice * cmd.DstSize.depth, 16);
       if (cmd.EffectiveBytesPerRow == SrcRowPitch) {
@@ -4172,10 +4587,22 @@ public:
           }
         }
       }
+      /* ml1252: what the lost-level refill below needs, taken before the
+       * upload lambda moves dst and cmd away. */
+      Rc<Texture> refill_dst = dst;
+      const uint32_t refill_level = cmd.Dst.MipLevel, refill_slice = cmd.Dst.ArraySlice;
+      const bool refill_full_level =
+          cmd.DstOrigin.x == 0 && cmd.DstOrigin.y == 0 && cmd.DstOrigin.z == 0 && cmd.DstSize.depth == 1 &&
+          cmd.DstSize.width == std::max(1u, dst->width() >> refill_level) &&
+          cmd.DstSize.height == std::max(1u, dst->height() >> refill_level);
+      if (mip_bias) {
+        dst->markLevelFilled(refill_level);
+        dst->noteLevelWritten(refill_level);   /* ml1256 */
+      }
       SwitchToBlitEncoder(CommandBufferState::UpdateBlitEncoderActive);
       EmitOP([staging_buffer, offset, dst = std::move(dst), cmd = std::move(cmd),
             bytes_per_depth_slice](ArgumentEncodingContext &enc) {
-        auto texture = enc.access(dst, cmd.Dst.MipLevel, cmd.Dst.ArraySlice, ResourceAccess::Write);
+        auto texture = enc.access(dst, cmd.Dst.MipLevel, cmd.Dst.ArraySlice, DXMT_ENCODER_RESOURCE_ACESS_WRITE);
         auto &cmd_cptex = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_texture>();
         cmd_cptex.type = WMTBlitCommandCopyFromBufferToTexture;
         cmd_cptex.src = staging_buffer;
@@ -4188,11 +4615,19 @@ public:
         cmd_cptex.level = cmd.Dst.MipLevel;
         cmd_cptex.origin = cmd.DstOrigin;
       });
+
+      /* ml1252: REFILL LEVELS A CLAMPED COPY LOST -- see RefillLostLevels. The
+       * level just uploaded is decoded in bc_decoded; the one below it may be lost. */
+      if (mip_bias && bc_decoded && refill_full_level && ((refill_dst->lostLevels() >> (refill_level + 1)) & 1u)) {
+        PerfTimer _t{g_perf.refill_ns};   /* ml1254 */
+        RefillLostLevels(refill_dst, bc_decoded.get(), std::max(1u, refill_dst->width() >> refill_level),
+                         std::max(1u, refill_dst->height() >> refill_level), bc_kind, refill_level + 1, refill_slice);
+      }
     } else if (auto staging_dst = GetStagingResource(cmd.pDst, cmd.DstSubresource)) {
       // staging: ...
-      UNIMPLEMENTED("update texture: staging");
+      UNIMPLEMENTED("update staging texture");
     } else {
-      UNREACHABLE
+      UNIMPLEMENTED("unknown texture");
     }
   }
 
@@ -4206,11 +4641,32 @@ public:
     std::lock_guard<mutex_t> lock(mutex);
 
     if (auto dst = GetTexture(cmd.pDst)) {
+      /* ml745: TRANSLATE THE MIP INDEX THROUGH THE CLAMP.
+       *
+       * When a BC texture is clamped, the D3D-visible descriptor keeps its full
+       * mip count and only the Metal texture is smaller, so uploads still arrive
+       * with LOGICAL indices. Logical mip N has exactly the dimensions of
+       * physical mip N-bias, so extents, origins and pitches computed from the
+       * logical descriptor remain correct -- only the INDEX shifts. Levels above
+       * the bias no longer exist physically and are dropped; the clamped texture
+       * simply starts at what used to be mip `bias`.
+       *
+       * Without this every streamed update would land on the wrong mip, which is
+       * worse than not clamping at all. */
+      const uint32_t mip_bias = dst->mipBias();
+      if (mip_bias) {
+        if (cmd.Dst.MipLevel < mip_bias) {
+          g_bc_clamp_dropped.fetch_add(1, std::memory_order_relaxed);
+          return;
+        }
+        cmd.Dst.MipLevel -= mip_bias;
+        g_bc_clamp_xlated.fetch_add(1, std::memory_order_relaxed);
+      }
 
       SwitchToBlitEncoder(CommandBufferState::UpdateBlitEncoderActive);
       EmitOP([=, src = std::move(src), dst = std::move(dst), cmd = std::move(cmd)](ArgumentEncodingContext &enc) {
-        auto [src_buffer, src_offset] = enc.access(src, 0, src->length(), ResourceAccess::Read);
-        auto texture = enc.access(dst, cmd.Dst.MipLevel, cmd.Dst.ArraySlice, ResourceAccess::Write);
+        auto [src_buffer, src_offset] = enc.access(src, 0, src->length(), DXMT_ENCODER_RESOURCE_ACESS_READ);
+        auto texture = enc.access(dst, cmd.Dst.MipLevel, cmd.Dst.ArraySlice, DXMT_ENCODER_RESOURCE_ACESS_WRITE);
         auto &cmd_cptex = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_texture>();
         cmd_cptex.type = WMTBlitCommandCopyFromBufferToTexture;
         cmd_cptex.src = src_buffer->buffer();
@@ -4308,7 +4764,7 @@ public:
   /**
   Compute pipeline can be invalidate by reasons:
   - shader program changes
-  TODO: maybe we don't need this, since compute shader can be pre-compiled
+  TOOD: maybe we don't need this, since compute shader can be pre-compiled
   */
   void
   InvalidateComputePipeline() {
@@ -4389,10 +4845,11 @@ public:
       /* Setup RenderCommandEncoder */
       struct RENDER_TARGET_STATE {
         Rc<Texture> Texture;
-        uint64_t viewId;
+        unsigned viewId;
         UINT RenderTargetIndex;
         UINT DepthPlane;
         WMTPixelFormat PixelFormat = WMTPixelFormatInvalid;
+        WMTLoadAction LoadAction{WMTLoadActionLoad};
       };
 
       uint32_t effective_render_target = 0;
@@ -4412,8 +4869,10 @@ public:
       }
       struct DEPTH_STENCIL_STATE {
         Rc<Texture> Texture{};
-        uint64_t viewId{};
+        unsigned viewId{};
         WMTPixelFormat PixelFormat = WMTPixelFormatInvalid;
+        WMTLoadAction DepthLoadAction{WMTLoadActionLoad};
+        WMTLoadAction StencilLoadAction{WMTLoadActionLoad};
         unsigned ReadOnlyFlags{};
       };
       // auto &dsv = state_.OutputMerger.DSV;
@@ -4421,7 +4880,7 @@ public:
       uint32_t render_target_width = state_.OutputMerger.RenderTargetWidth;
       uint32_t render_target_height = state_.OutputMerger.RenderTargetHeight;
       bool uav_only = false;
-      uint32_t sample_count = state_.OutputMerger.SampleCount;
+      uint32_t uav_only_sample_count = 0;
       if (state_.OutputMerger.DSV) {
         dsv_info.Texture = state_.OutputMerger.DSV->texture();
         dsv_info.viewId = state_.OutputMerger.DSV->viewId();
@@ -4438,7 +4897,7 @@ public:
         auto &viewport = state_.Rasterizer.viewports[0];
         render_target_width = viewport.Width;
         render_target_height = viewport.Height;
-        sample_count = state->UAVOnlySampleCount();
+        uav_only_sample_count = state->UAVOnlySampleCount();
         if (!(render_target_width && render_target_height)) {
           ERR("uav only rendering is enabled but viewport is empty");
           return false;
@@ -4450,7 +4909,7 @@ public:
       allocated_encoder_argbuf_size_ = allocated_encoder_argbuf_size.get();
 
       EmitST([rtvs = std::move(rtvs), dsv = std::move(dsv_info), effective_render_target, uav_only,
-            render_target_height, render_target_width, sample_count,
+            render_target_height, render_target_width, uav_only_sample_count,
             render_target_array, encoder_argbuf_size = std::move(allocated_encoder_argbuf_size)](ArgumentEncodingContext &ctx) {
         auto pool = WMT::MakeAutoreleasePool();
         uint32_t dsv_planar_flags = DepthStencilPlanarFlags(dsv.PixelFormat);
@@ -4461,40 +4920,40 @@ public:
             continue;
           }
           auto &color = info.colors[rtv.RenderTargetIndex];
-          color.attachment = ctx.access<PipelineStage::Pixel>(rtv.Texture, rtv.viewId, ResourceAccess::ReadWrite);
+          color.attachment = ctx.access(rtv.Texture, rtv.viewId, DXMT_ENCODER_RESOURCE_ACESS_READWRITE);
           color.depth_plane = rtv.DepthPlane;
-          color.load_action = WMTLoadActionLoad;
+          color.load_action = rtv.LoadAction;
           color.store_action = WMTStoreActionStore;
-          info.tile_barrier_pso_key.color_formats[rtv.RenderTargetIndex] = rtv.PixelFormat;
         };
 
         if (dsv.Texture.ptr()) {
-          auto access_flag = ResourceAccess::Read;
+          auto access_flag = ((dsv.ReadOnlyFlags & dsv_planar_flags) == dsv_planar_flags)
+                                 ? DXMT_ENCODER_RESOURCE_ACESS_READ
+                                 : DXMT_ENCODER_RESOURCE_ACESS_READWRITE;
           // TODO: ...should know more about store behavior (e.g. DiscardView)
           if (dsv_planar_flags & 1) {
             auto &depth = info.depth;
-            depth.attachment = ctx.access<PipelineStage::Pixel>(dsv.Texture, dsv.viewId, access_flag);
-            depth.load_action = WMTLoadActionLoad;
+            depth.attachment = ctx.access(dsv.Texture, dsv.viewId, access_flag);
+            depth.load_action = dsv.DepthLoadAction;
             depth.store_action = WMTStoreActionStore;
           }
 
           if (dsv_planar_flags & 2) {
             auto &stencil = info.stencil;
-            stencil.attachment = ctx.access<PipelineStage::Pixel>(dsv.Texture, dsv.viewId, access_flag);
-            stencil.load_action = WMTLoadActionLoad;
+            stencil.attachment = ctx.access(dsv.Texture, dsv.viewId, access_flag);
+            stencil.load_action = dsv.StencilLoadAction;
             stencil.store_action = WMTStoreActionStore;
           }
         }
         if (effective_render_target == 0) {
           if (uav_only) {
-            info.default_raster_sample_count = sample_count;
+            info.default_raster_sample_count = uav_only_sample_count;
           }
         }
 
         info.render_target_height = render_target_height;
         info.render_target_width = render_target_width;
         info.render_target_array_length = render_target_array;
-        info.tile_barrier_pso_key.raster_sample_count = sample_count;
       });
     }
 
@@ -4620,6 +5079,7 @@ public:
   template <bool IndexedDraw>
   DrawCallStatus
   FinalizeTessellationRenderPipeline() {
+    if (dxmt_no_mesh_draws()) return DrawCallStatus::Invalid;   /* ml869 */
     if (cmdbuf_state == CommandBufferState::TessellationRenderPipelineReady)
       return DrawCallStatus::Tessellation;
     auto HS = GetManagedShader<PipelineStage::Hull>();
@@ -4676,7 +5136,6 @@ public:
       auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setpso>();
       cmd.type = WMTRenderCommandSetPSO;
       cmd.pso = GraphicsPipeline.PipelineState;
-      render_encoder->last_pso = GraphicsPipeline.PipelineState;
     });
 
     cmdbuf_state = CommandBufferState::TessellationRenderPipelineReady;
@@ -4701,6 +5160,7 @@ public:
   template <bool IndexedDraw>
   DrawCallStatus
   FinalizeGeometryRenderPipeline() {
+    if (dxmt_no_mesh_draws()) return DrawCallStatus::Invalid;   /* ml869 */
     if (cmdbuf_state == CommandBufferState::GeometryRenderPipelineReady)
       return DrawCallStatus::Geometry;
     if (!SwitchToRenderEncoder()) {
@@ -4722,7 +5182,6 @@ public:
       auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setpso>();
       cmd.type = WMTRenderCommandSetPSO;
       cmd.pso = GraphicsPipeline.PipelineState;
-      render_encoder->last_pso = GraphicsPipeline.PipelineState;
     });
 
     cmdbuf_state = CommandBufferState::GeometryRenderPipelineReady;
@@ -4778,7 +5237,6 @@ public:
       auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setpso>();
       cmd.type = WMTRenderCommandSetPSO;
       cmd.pso = GraphicsPipeline.PipelineState;
-      enc.currentRenderEncoder()->last_pso = GraphicsPipeline.PipelineState;
     });
 
     cmdbuf_state = CommandBufferState::RenderPipelineReady;
@@ -4805,6 +5263,12 @@ public:
     if (status = FinalizeCurrentRenderPipeline<IndexedDraw>(); status == DrawCallStatus::Invalid) {
       return status;
     }
+    /* ml1254: draw census */
+    g_perf.draws.fetch_add(1, std::memory_order_relaxed);
+    if (status == DrawCallStatus::Tessellation)
+      g_perf.draws_tess.fetch_add(1, std::memory_order_relaxed);
+    else if (status == DrawCallStatus::Geometry)
+      g_perf.draws_gs.fetch_add(1, std::memory_order_relaxed);
     UpdateVertexBuffer();
     UpdateSOTargets();
     if (dirty_state.any(DirtyState::DepthStencilState)) {
@@ -4969,11 +5433,10 @@ public:
       auto &so_slot0 = state_.StreamOutput.Targets[0];
       if (so_slot0.Offset == 0xFFFFFFFF) {
         EmitST([slot0 = so_slot0.Buffer->buffer()](ArgumentEncodingContext &enc) {
-          auto [buffer, buffer_offset] =
-              enc.access<PipelineStage::Geometry>(slot0, 0, slot0->length(), ResourceAccess::Write);
+          auto [buffer, buffer_offset] = enc.access<true>(slot0, 0, slot0->length(), DXMT_ENCODER_RESOURCE_ACESS_WRITE);
           auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setbuffer>();
           cmd.type = WMTRenderCommandSetVertexBuffer;
-          cmd.buffer = buffer->buffer();
+          cmd.buffer = buffer->buffer();;
           cmd.offset = buffer_offset;
           cmd.index = 20;
           enc.makeResident<PipelineStage::Vertex, PipelineKind::Ordinary>(slot0.ptr(), false, true);
@@ -4981,11 +5444,10 @@ public:
         });
       } else {
         EmitST([slot0 = so_slot0.Buffer->buffer(), offset = so_slot0.Offset](ArgumentEncodingContext &enc) {
-          auto [buffer, buffer_offset] =
-              enc.access<PipelineStage::Geometry>(slot0, 0, slot0->length(), ResourceAccess::Write);
+          auto [buffer, buffer_offset] = enc.access<true>(slot0, 0, slot0->length(), DXMT_ENCODER_RESOURCE_ACESS_WRITE);
           auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setbuffer>();
           cmd.type = WMTRenderCommandSetVertexBuffer;
-          cmd.buffer = buffer->buffer();
+          cmd.buffer = buffer->buffer();;
           cmd.offset = offset + buffer_offset;
           cmd.index = 20;
           enc.makeResident<PipelineStage::Vertex, PipelineKind::Ordinary>(slot0.ptr(), false, true);
@@ -5125,6 +5587,8 @@ public:
 
 protected:
   D3D11ContextState state_;
+  /* madeira-bcd: context state swap -- the object swapped in last */
+  Com<MTLD3D11DeviceContextState> current_state_object_;
   D3D11UserDefinedAnnotation annotation_;
   MTLD3D11ContextExt<ContextInternalState> ext_;
   uint64_t max_object_threadgroups_;
@@ -5165,7 +5629,7 @@ class MTLD3D11ContextExt : public IMTLD3D11ContextExt1 {
     uint32_t input_height;
     uint32_t output_width;
     uint32_t output_height;
-    Rc<TemporalScaler> scaler;
+    WMT::Reference<WMT::FXTemporalScaler> scaler;
     Rc<Texture> mv_downscaled;
   };
 public:
@@ -5223,7 +5687,7 @@ public:
       return;
     }
 
-    Rc<TemporalScaler> scaler;
+    WMT::Reference<WMT::FXTemporalScaler> scaler;
     Rc<Texture> mv_downscaled;
 
     for(CachedTemporalScaler& entry: scaler_cache_) {
@@ -5267,7 +5731,7 @@ public:
       info.input_content_min_scale = 1.0f;
       info.input_content_max_scale =  3.0f;
       info.requires_synchronous_initialization = true;
-      scaler_entry.scaler = new TemporalScaler(ctx_->device->GetMTLDevice(), info);
+      scaler_entry.scaler = ctx_->device->GetMTLDevice().newTemporalScaler(info);
       if (pDesc->MotionVectorInDisplayRes) {
         WMTTextureInfo tex_info;
         tex_info.width = scaler_entry.input_width;
@@ -5343,15 +5807,11 @@ public:
   }
 
   void STDMETHODCALLTYPE BeginUAVOverlap() final {
-    ctx_->EmitOP([](ArgumentEncodingContext &enc) {
-      enc.setIntrapassBarrierControl(kIntrapassControlBitIgnoreUAVWaW);
-    });
+    // TODO
   }
 
   void STDMETHODCALLTYPE EndUAVOverlap() final {
-    ctx_->EmitOP([](ArgumentEncodingContext &enc) {
-      enc.setIntrapassBarrierControl(0);
-    });
+    // TODO
   }
 
   virtual HRESULT STDMETHODCALLTYPE
@@ -5387,6 +5847,18 @@ struct used_dynamic_lineartexture {
   Rc<TextureAllocation> allocation;
   bool latest;
 };
+
+inline bool
+cmdlistKeepBlock() {
+  static const bool on = [] {
+    const std::string v = env::getEnvVar("DXMT_CMDLIST_KEEP_BLOCK");
+    const bool r = !v.empty() && v != "0";
+    if (r)
+      ERR("[cmdlist-keep] DXMT_CMDLIST_KEEP_BLOCK=", v, " (command lists keep their first 2 MB CPU block)");
+    return r;
+  }();
+  return on;
+}
 
 class MTLD3D11CommandList : public ManagedDeviceChild<ID3D11CommandList> {
 public:
@@ -5427,10 +5899,14 @@ public:
     visibility_query_count = 0;
     issued_visibility_query.clear();
     issued_event_query.clear();
-    issued_timestamp_query.clear();
     list.reset();
     staging_allocator.free_blocks(~0uLL);
-    cpu_command_allocator.free_blocks(~0uLL);
+    /* DXMT_CMDLIST_KEEP_BLOCK=1 keeps this list's first 2 MB CPU command block
+     * across recycles (see RingBumpState::free_blocks_keep_first). Unset/0: as before. */
+    if (cmdlistKeepBlock())
+      cpu_command_allocator.free_blocks_keep_first();
+    else
+      cpu_command_allocator.free_blocks(~0uLL);
 
     promote_flush = false;
   };
@@ -5509,9 +5985,8 @@ public:
   std::vector<Rc<StagingResource>> read_staging_resources;
   std::vector<Rc<StagingResource>> written_staging_resources;
   uint32_t visibility_query_count = 0;
-  std::vector<std::pair<Com<MTLD3D11OcclusionQuery>, uint32_t>> issued_visibility_query;
+  std::vector<std::pair<Com<IMTLD3DOcclusionQuery>, uint32_t>> issued_visibility_query;
   std::vector<Com<MTLD3D11EventQuery>> issued_event_query;
-  std::vector<Com<MTLD3D11TimestampQuery>> issued_timestamp_query;
 
 private:
   UINT context_flag;

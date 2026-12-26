@@ -4,6 +4,7 @@
 #include "dxmt_format.hpp"
 #include "dxmt_presenter.hpp"
 #include "util_likely.hpp"
+#include "dxmt_mem_census.hpp"
 
 
 namespace dxmt {
@@ -32,6 +33,7 @@ Presenter::Presenter(WMT::Device device, WMT::MetalLayer layer, InternalCommandL
   texture_info.sample_count = 1;
   texture_info.array_length = 1;
   gamma_lut_texture_ = device.newTexture(texture_info);
+  mem_census_add(MEMOWN_PRESENTER, mem_census_texture_bytes(texture_info));  /* ml677 */
 }
 
 bool
@@ -101,6 +103,15 @@ Presenter::changeGammaRamp(const DXMTGammaRamp *gamma_ramp) {
   }
 }
 
+void
+Presenter::setDisplaySyncEnabled(bool enabled) {
+  if (layer_props_.display_sync_enabled == enabled)
+    return;
+
+  layer_props_.display_sync_enabled = enabled;
+  layer_.setProps(layer_props_);
+}
+
 Presenter::PresentState
 Presenter::synchronizeLayerProperties() {
   uint64_t display_setting_version = 0;
@@ -152,11 +163,14 @@ Presenter::synchronizeLayerProperties() {
 
 WMT::MetalDrawable
 Presenter::encodeCommands(
-    WMT::CommandBuffer cmdbuf, WMT::Texture backbuffer, DXMTPresentMetadata metadata,
-    std::function<void(WMT::RenderCommandEncoder)> &&wait_fences,
-    std::function<void(WMT::RenderCommandEncoder)> &&update_fences
+    WMT::CommandBuffer cmdbuf, WMT::Fence fence, WMT::Texture backbuffer, DXMTPresentMetadata metadata
 ) {
   auto drawable = layer_.nextDrawable();
+  /* iOS-Madeira RAW mode: the unix thunk returns nil inside the
+   * frame-skip window (mailbox). Skip the blit — caller drops the
+   * present on a nil drawable. */
+  if (!drawable)
+    return drawable;
 
   WMTRenderPassInfo info;
   WMT::InitializeRenderPassInfo(info);
@@ -164,7 +178,8 @@ Presenter::encodeCommands(
   info.colors[0].store_action = WMTStoreActionStore;
   info.colors[0].texture = drawable.texture();
   auto encoder = cmdbuf.renderCommandEncoder(info);
-  wait_fences(encoder);
+  if (fence)
+    encoder.waitForFence(fence, WMTRenderStageFragment);
   encoder.setFragmentTexture(backbuffer, 0);
   encoder.setFragmentTexture(gamma_lut_texture_, 1);
 
@@ -179,7 +194,7 @@ Presenter::encodeCommands(
   }
   encoder.setViewport({0, 0, width, height, 0, 1});
   encoder.drawPrimitives(WMTPrimitiveTypeTriangle, 0, 3);
-  update_fences(encoder);
+
   encoder.endEncoding();
 
   return drawable;

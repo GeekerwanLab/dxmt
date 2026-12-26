@@ -230,6 +230,89 @@ struct present_data {
   return output;
 }
 
+/* MADEIRA (WOW64_DESIGN.md section 7.11): the shader resolve and the
+ * render-pass stretch blit the Direct3D 9 frontend needs. Imported from the
+ * upstream v0.4-d3d9 tag; listed in LICENSE-MADEIRA.md. d3d11 resolves only
+ * through Metal's own multisample-resolve store action and never scales, so
+ * neither of these had a caller before. */
+
+struct resolve_data {
+  float4 position [[position]];
+};
+
+struct DXMTResolveMetadata {
+  uint2 src_origin;
+  uint2 dst_origin;
+  uint2 size;
+};
+
+[[vertex]] resolve_data vs_resolve_msaa(ushort id [[vertex_id]],
+                                        constant DXMTResolveMetadata& meta [[buffer(0)]]) {
+  const float2 uv = float2((id << 1) & 2, id & 2);
+  resolve_data output;
+  output.position = float4(uv * float2(2, -2) + float2(-1, 1), 0, 1);
+  return output;
+}
+
+[[fragment]] float4 fs_resolve_msaa_average(resolve_data input [[stage_in]],
+                                            texture2d_ms<float, access::read> source [[texture(0)]],
+                                            constant DXMTResolveMetadata& meta [[buffer(0)]]) {
+  float4 output = float4(0);
+  const uint count = source.get_num_samples();
+  const uint2 coord = meta.src_origin + uint2(input.position.xy) - meta.dst_origin;
+  for (uint i = 0; i < count; i++)
+    output += source.read(coord, i);
+  return output / count;
+}
+
+struct resolve_depth_output {
+  float depth [[depth(any)]];
+};
+
+// D3D9 StretchRect of a multisampled depth surface to a single-sample one is a
+// point resolve: sample 0 of the source, which is what D3DTEXF_POINT selects. The
+// source binds as a multisampled depth texture; the fragment writes the picked
+// sample straight to the destination depth attachment.
+[[fragment]] resolve_depth_output fs_resolve_msaa_depth(resolve_data input [[stage_in]],
+                                                        depth2d_ms<float, access::read> source [[texture(0)]],
+                                                        constant DXMTResolveMetadata& meta [[buffer(0)]]) {
+  resolve_depth_output output;
+  const uint2 coord = meta.src_origin + uint2(input.position.xy) - meta.dst_origin;
+  output.depth = source.read(coord, 0);
+  return output;
+}
+
+struct blit_data {
+  float4 position [[position]];
+  float2 uv [[user(coord)]];
+};
+
+struct DXMTStretchBlitMetadata {
+  float2 src_uv_origin;
+  float2 src_uv_size;
+};
+
+// Fullscreen quad in NDC; uv is [0,1]² that the fragment stage maps
+// onto the metadata sub-rect. Computing the sub-rect mapping in the
+// fragment stage avoids needing setVertexBytes (which winemetal's
+// encoder API doesn't expose; only setFragmentBytes), so the
+// metadata buffer only has to be bound to the fragment stage.
+[[vertex]] blit_data vs_blit_quad(ushort id [[vertex_id]]) {
+  blit_data output;
+  float2 uv = float2((id << 1) & 2, id & 2);
+  output.position = float4(uv * float2(2, -2) + float2(-1, 1), 0, 1);
+  output.uv = uv;
+  return output;
+}
+
+[[fragment]] float4 fs_blit_quad(blit_data input [[stage_in]],
+                                 texture2d<float, access::sample> source [[texture(0)]],
+                                 sampler smp [[sampler(0)]],
+                                 constant DXMTStretchBlitMetadata& meta [[buffer(0)]]) {
+  float2 src_uv = meta.src_uv_origin + input.uv * meta.src_uv_size;
+  return source.sample(smp, src_uv);
+}
+
 constant constexpr float PQ_M1 = 0.1593017578125;
 constant constexpr float PQ_M2 = 78.84375;
 constant constexpr float PQ_C1 = 0.8359375;
@@ -339,7 +422,7 @@ float3 to_srgb(float3 linear) {
   if (present_with_hdr_metadata) {
     // tone mapping: BT.2408 EETF + maxRGB
     float max_content_luminance = meta.max_content_luminance;
-    float min_content_luminance = 1; // in case of division by 0
+    float min_content_luminance = 1; // in case of divison by 0
     float max_display_luminance = meta.max_display_luminance;
     float min_display_luminance = 0;
     float3 clamped = clamp(output_rgb, float3(min_content_luminance), float3(max_content_luminance));
@@ -384,7 +467,8 @@ struct DXMTTSDispatchMarshal {
 
     uint patch_count_per_instance = task.draw_arguments.x / (uint)task.control_point_count;
     uint x = (patch_count_per_instance - 1) / task.patch_per_group + 1;
-    if (x * task.draw_arguments.y > task.max_object_threadgroups) {
+    if ((task.draw_arguments.x * task.draw_arguments.y) == 0 ||
+        x * task.draw_arguments.y > task.max_object_threadgroups) {
       output.x = 0;
       output.y = 0;
       output.z = 0;
@@ -396,6 +480,7 @@ struct DXMTTSDispatchMarshal {
 
     if (task.end_of_command)
       break;
+    index++;
   };
 }
 
@@ -417,7 +502,8 @@ struct DXMTGSDispatchMarshal {
     device DXMTDispatchArguments& output = task.dispatch_arguments_out;
 
     uint x = (task.draw_arguments.x - 1) / task.vertex_count_per_warp + 1;
-    if (x * task.draw_arguments.y > task.max_object_threadgroups) {
+    if ((task.draw_arguments.x * task.draw_arguments.y) == 0 ||
+        x * task.draw_arguments.y > task.max_object_threadgroups) {
       output.x = 0;
       output.y = 0;
       output.z = 0;
@@ -429,6 +515,7 @@ struct DXMTGSDispatchMarshal {
 
     if (task.end_of_command)
       break;
+    index++;
   };
 }
 
@@ -606,8 +693,4 @@ struct DXMTClearUintMetadata {
   float2 hi_mv_pixel = hi_mv * mv_scale;
   float2 lo_mv_pixel = hi_mv_pixel * scale;
   downscaled.write(lo_mv_pixel.xyxy, pos); 
-}
-
-[[kernel]] void tile_barrier(ushort2 pos [[thread_position_in_threadgroup]]) {
-  // empty
 }

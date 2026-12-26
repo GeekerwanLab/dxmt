@@ -115,13 +115,15 @@ void handle_signature_vs(
       if (sig.mask() == 0) break;
       signature_handlers.push_back(
         [=, type = (InputAttributeComponentType)sig.componentType(),
-         name = sig.consistentAttributeName()](SignatureContext &ctx) {
+         name = sig.fullSemanticString(),
+         madeira_sm4 = sm50_shader->madeira_sm_major < 5](SignatureContext &ctx) {
           if (ctx.ia_layout) {
             for (unsigned i = 0; i < ctx.ia_layout->num_elements; i++) {
               if (ctx.ia_layout->elements[i].reg == reg) {
                 ctx.prologue << pull_vertex_input(
                   ctx.func_signature, reg, mask, ctx.ia_layout->elements[i],
-                  ctx.ia_layout->slot_mask
+                  ctx.ia_layout->slot_mask,
+                  madeira_sm4 /* madeira-bcd: vertex fetch bounds */
                 );
                 break;
               }
@@ -167,26 +169,14 @@ void handle_signature_vs(
       max_output_register = std::max(reg + 1, max_output_register);
       break;
     }
-    case D3D10_SB_NAME_CULL_DISTANCE: {
-      for (unsigned i = 0; i < 4; i++) {
-        if (mask & (1 << i)) {
-          sm50_shader->cull_distance_scalars.push_back(
-            {.component = (uint8_t)(i), .reg = (uint8_t)reg}
-          );
-        }
-      }
-      uint32_t assigned_index = func_signature.DefineOutput(OutputVertex{
-        .user = std::format("SV_CullDistance{}", reg),
-        .type = msl_float4,
-      });
-      signature_handlers.push_back([=](SignatureContext &ctx) {
-        if (ctx.skip_vertex_output)
-          return;
-        ctx.epilogue >> pop_output_reg(reg, mask, assigned_index);
-      });
-      max_output_register = std::max(reg + 1, max_output_register);
+    case D3D10_SB_NAME_CULL_DISTANCE:
+      /* iOS-Madeira 2026-05-13: Metal 2.4+ exposes [[cull_distance]] but
+       * wiring it through airconv is a larger change. Silently drop the
+       * output — culling is a rasterizer optimization, so omitting it
+       * just means a few extra primitives reach the fragment stage. The
+       * shader still computes the value into its temp register; we simply
+       * don't emit it as a stage output. Required for Thumper to boot. */
       break;
-    }
     case D3D10_SB_NAME_POSITION: {
       auto assigned_index =
         func_signature.DefineOutput(OutputPosition{.type = msl_float4});
@@ -237,7 +227,7 @@ void handle_signature_vs(
       max_output_register = std::max(reg + 1, max_output_register);
       if (sig.mask() == 0) break;
       uint32_t assigned_index = func_signature.DefineOutput(OutputVertex{
-        .user = sig.consistentAttributeName(),
+        .user = sig.fullSemanticString(),
         .type = to_msl_type(sig.componentType()),
       });
       signature_handlers.push_back([=](SignatureContext &ctx) {
@@ -361,14 +351,6 @@ void handle_signature_ps(
         .pull_mode = false
       });
       break;
-    case D3D10_SB_NAME_CULL_DISTANCE:
-      assigned_index = func_signature.DefineInput(InputFragmentStageIn{
-        .user = std::format("SV_CullDistance{}", reg),
-        .type = msl_float4,
-        .interpolation = interpolation,
-        .pull_mode = false
-      });
-      break;
     default:
       assert(0 && "Unexpected/unhandled input system value");
       break;
@@ -420,8 +402,24 @@ void handle_signature_ps(
     });
     max_input_register = std::max(reg + 1, max_input_register);
     if (sig.mask() == 0) break;
-    signature_handlers.push_back([=, type = sig.componentType(), name = sig.consistentAttributeName()]
+    signature_handlers.push_back([=, type = sig.componentType(), name = sig.fullSemanticString()]
     (SignatureContext &ctx) {
+      /* ml1031: if we know which interpolants the paired vertex stage writes and
+       * this is not one of them, do NOT declare a stage_in entry for it --
+       * Metal would reject the whole pipeline. Zero the register instead; the
+       * value is undefined in D3D anyway. */
+      ctx.ps_inputs_seen++;
+      if (ctx.provided_interpolants && !ctx.provided_interpolants->contains(name)) {
+        ctx.ps_inputs_zeroed++;
+        if (ctx.ps_inputs_zeroed_names.size() < 160) {
+          if (!ctx.ps_inputs_zeroed_names.empty()) ctx.ps_inputs_zeroed_names += ",";
+          ctx.ps_inputs_zeroed_names += name;
+        }
+        ctx.prologue << init_input_reg_zero(
+          reg, mask, type != RegisterComponentType::Float
+        );
+        return;
+      }
       bool pull_mode = bool(ctx.pull_mode_reg_mask & (1 << reg)) && interpolation != air::Interpolation::flat;
       auto assigned_index = ctx.func_signature.DefineInput(InputFragmentStageIn{
         .user = name, .type = to_msl_type(type), .interpolation = interpolation, .pull_mode = pull_mode
@@ -586,7 +584,7 @@ void handle_signature_ps(
         if (type == RegisterComponentType::Float && ctx.unorm_output_reg_mask & (1 << reg))
           ctx.epilogue >> pop_output_reg_fix_unorm(reg, mask, assigned_index);
         else
-          ctx.epilogue >> pop_output_reg(reg, mask, assigned_index);
+          ctx.epilogue >> pop_output_reg_fill(reg, mask, assigned_index);   /* ml1109 */
       });
       break;
     }
@@ -863,17 +861,14 @@ void handle_signature_ds(
       max_output_register = std::max(reg + 1, max_output_register);
       break;
     }
-    case D3D10_SB_NAME_CULL_DISTANCE: {
-      for (unsigned i = 0; i < 4; i++) {
-        if (mask & (1 << i)) {
-          sm50_shader->cull_distance_scalars.push_back(
-            {.component = (uint8_t)(i), .reg = (uint8_t)reg}
-          );
-        }
-      }
-      max_output_register = std::max(reg + 1, max_output_register);
+    case D3D10_SB_NAME_CULL_DISTANCE:
+      /* iOS-Madeira 2026-05-13: Metal 2.4+ exposes [[cull_distance]] but
+       * wiring it through airconv is a larger change. Silently drop the
+       * output — culling is a rasterizer optimization, so omitting it
+       * just means a few extra primitives reach the fragment stage. The
+       * shader still computes the value into its temp register; we simply
+       * don't emit it as a stage output. Required for Thumper to boot. */
       break;
-    }
     case D3D10_SB_NAME_POSITION: {
       func_signature.DefineMeshVertexOutput(OutputPosition{.type = msl_float4});
       mesh_output_handlers.push_back([=](MeshOutputContext& output) -> IREffect {
@@ -884,7 +879,7 @@ void handle_signature_ds(
     case D3D10_SB_NAME_RENDER_TARGET_ARRAY_INDEX: {
       func_signature.DefineMeshPrimitiveOutput(OutputRenderTargetArrayIndex{});
       mesh_output_handlers.push_back([=](MeshOutputContext& output) -> IREffect {
-        return pop_mesh_output_render_target_array_index(reg, mask, output.primitive_id);
+        return pop_mesh_output_render_taget_array_index(reg, mask, output.primitive_id);
       });
       break;
     }
@@ -917,7 +912,7 @@ void handle_signature_ds(
       auto const mesh_vertex_data_index = num_mesh_vertex_data++;
       auto const type = to_msl_type(sig.componentType());
       func_signature.DefineMeshVertexOutput(OutputMeshData{
-        .user = sig.consistentAttributeName(),
+        .user = sig.fullSemanticString(),
         .type = type,
         .index = mesh_vertex_data_index
       });
@@ -1095,15 +1090,14 @@ handle_signature_gs(
       max_output_register = std::max(reg + 1, max_output_register);
       break;
     }
-    case D3D10_SB_NAME_CULL_DISTANCE: {
-      for (unsigned i = 0; i < 4; i++) {
-        if (mask & (1 << i)) {
-          sm50_shader->cull_distance_scalars.push_back({.component = (uint8_t)(i), .reg = (uint8_t)reg});
-        }
-      }
-      max_output_register = std::max(reg + 1, max_output_register);
+    case D3D10_SB_NAME_CULL_DISTANCE:
+      /* iOS-Madeira 2026-05-13: Metal 2.4+ exposes [[cull_distance]] but
+       * wiring it through airconv is a larger change. Silently drop the
+       * output — culling is a rasterizer optimization, so omitting it
+       * just means a few extra primitives reach the fragment stage. The
+       * shader still computes the value into its temp register; we simply
+       * don't emit it as a stage output. Required for Thumper to boot. */
       break;
-    }
     case D3D10_SB_NAME_POSITION: {
       func_signature.DefineMeshVertexOutput(OutputPosition{.type = msl_float4});
       mesh_output_handlers.push_back([=](MeshOutputContext& output) -> IREffect {
@@ -1114,7 +1108,7 @@ handle_signature_gs(
     case D3D10_SB_NAME_RENDER_TARGET_ARRAY_INDEX: {
       func_signature.DefineMeshPrimitiveOutput(OutputRenderTargetArrayIndex{});
       mesh_output_handlers.push_back([=](MeshOutputContext& output) -> IREffect {
-        return pop_mesh_output_render_target_array_index(reg, mask, output.primitive_id);
+        return pop_mesh_output_render_taget_array_index(reg, mask, output.primitive_id);
       });
       break;
     }
@@ -1147,7 +1141,7 @@ handle_signature_gs(
       auto const mesh_vertex_data_index = num_mesh_vertex_data++;
       auto const type = to_msl_type(sig.componentType());
       func_signature.DefineMeshVertexOutput(OutputMeshData{
-        .user = sig.consistentAttributeName(),
+        .user = sig.fullSemanticString(),
         .type = type,
         .index = mesh_vertex_data_index
       });

@@ -116,7 +116,7 @@ struct ShaderVariantTessellationVertexHull {
   using this_type = ShaderVariantTessellationVertexHull;
   ManagedInputLayout input_layout_handle;
   ManagedShader vertex_shader_handle;
-  SM50_INDEX_BUFFER_FORMAT index_buffer_format;
+  SM50_INDEX_BUFFER_FORAMT index_buffer_format;
   uint32_t max_potential_tess_factor;
   bool operator==(const this_type &rhs) const {
     return input_layout_handle == rhs.input_layout_handle &&
@@ -144,7 +144,7 @@ struct ShaderVariantGeometryVertex {
   using this_type = ShaderVariantGeometryVertex;
   ManagedInputLayout input_layout_handle;
   ManagedShader geometry_shader_handle;
-  SM50_INDEX_BUFFER_FORMAT index_buffer_format;
+  SM50_INDEX_BUFFER_FORAMT index_buffer_format;
   bool strip_topology;
   bool operator==(const this_type &rhs) const {
     return input_layout_handle == rhs.input_layout_handle &&
@@ -211,6 +211,11 @@ public:
   virtual MTL_SHADER_REFLECTION &reflection() = 0;
   virtual MTL_SM50_SHADER_ARGUMENT *constant_buffers_info() = 0;
   virtual MTL_SM50_SHADER_ARGUMENT *arguments_info() = 0;
+#if defined(__i386__)  /* madeira-bcd: 32-bit (i386) builds only, as the fork shipped it */
+  /* madeira-bcd: short constant buffers -- dcl_constantbuffer size (vec4)
+   * per slot cb0..cb13, 0 when not declared or not known. */
+  virtual const uint16_t *cb_declared_vec4() = 0;
+#endif
   virtual CompiledShader *get_shader(ShaderVariant variant) = 0;
   virtual const Sha1Digest& sha1() = 0;
   virtual void dump() = 0;

@@ -207,7 +207,7 @@ void setup_binding_table(
       };
     } else {
       resource_map.srv_buf_range_map[range_id] = {
-        srv.structure_stride,
+        srv.strucure_stride,
         [=, index = srv.arg_index](pvalue) {
           return get_item_in_argbuf_binding_table(binding_table_index, index);
         },
@@ -244,7 +244,7 @@ void setup_binding_table(
       };
     } else {
       resource_map.uav_buf_range_map[range_id] = {
-        uav.structure_stride,
+        uav.strucure_stride,
         [=, index = uav.arg_index](pvalue) {
           return get_item_in_argbuf_binding_table(binding_table_index, index);
         },
@@ -371,7 +371,7 @@ void setup_temp_register(
   }
 }
 
-void setup_metal_version(llvm::Module &module, SM50_SHADER_METAL_VERSION metal_version) {
+void setup_metal_version(llvm::Module &module, SM50_SHADER_METAL_VERSION metal_verison) {
   using namespace llvm;
   auto &context = module.getContext();
   auto createUnsignedInteger = [&](uint32_t s) {
@@ -381,7 +381,7 @@ void setup_metal_version(llvm::Module &module, SM50_SHADER_METAL_VERSION metal_v
 
   auto airVersion = module.getOrInsertNamedMetadata("air.version");
   auto airLangVersion = module.getOrInsertNamedMetadata("air.language_version");
-  switch (metal_version) {
+  switch (metal_verison) {
   case SM50_SHADER_METAL_320: {
     airVersion->addOperand(
         MDTuple::get(context, {createUnsignedInteger(2), createUnsignedInteger(7), createUnsignedInteger(0)})
@@ -427,12 +427,36 @@ llvm::Error convert_dxbc_pixel_shader(
     pso_unorm_output_reg_mask = pso_data->unorm_output_reg_mask;
     pso_sample_mask = pso_data->sample_mask;
   }
+
+  /* ml1031: the interpolants the paired vertex stage actually writes.
+   *
+   * Parsed HERE, from the vertex bytecode, rather than handed to us as strings:
+   * the names must match Signature::fullSemanticString() exactly (lowercased
+   * semantic + index, e.g. "texcoord4"), and the only way to guarantee that is
+   * to build them with the same code that builds this shader's own. */
+  std::unordered_set<std::string> provided_interpolants;
+  bool have_vertex_interface = false;
+  {
+    SM50_SHADER_PSO_VERTEX_INTERFACE_DATA *vs_iface = nullptr;
+    if (args_get_data<SM50_SHADER_PSO_VERTEX_INTERFACE, SM50_SHADER_PSO_VERTEX_INTERFACE_DATA>(
+          pArgs, &vs_iface
+        ) &&
+        vs_iface->vertex_bytecode && vs_iface->vertex_bytecode_size) {
+      CSignatureParser5 vs_out;
+      if (DXBCGetOutputSignature(vs_iface->vertex_bytecode, &vs_out) == S_OK) {
+        const D3D11_SIGNATURE_PARAMETER *vs_params;
+        vs_out.RastSignature()->GetParameters(&vs_params);
+        for (unsigned i = 0; i < vs_out.RastSignature()->GetNumParameters(); i++)
+          provided_interpolants.insert(Signature(vs_params[i]).fullSemanticString());
+        have_vertex_interface = true;
+      }
+    }
+  }
+
   SM50_SHADER_METAL_VERSION metal_version = SM50_SHADER_METAL_310;
-  SM50_SHADER_FLAG shader_flags = {};
   SM50_SHADER_COMMON_DATA *sm50_common = nullptr;
   if (args_get_data<SM50_SHADER_COMMON, SM50_SHADER_COMMON_DATA>(pArgs, &sm50_common)) {
     metal_version = sm50_common->metal_version;
-    shader_flags = sm50_common->flags;
   }
 
   IREffect prologue([](auto) { return std::monostate(); });
@@ -453,8 +477,27 @@ llvm::Error convert_dxbc_pixel_shader(
     sig_ctx.disable_depth_output = pso_disable_depth_output;
     sig_ctx.pull_mode_reg_mask = shader_info->pull_mode_reg_mask;
     sig_ctx.unorm_output_reg_mask = pso_unorm_output_reg_mask;
+    if (have_vertex_interface)
+      sig_ctx.provided_interpolants = &provided_interpolants;
     for (auto &p : pShaderInternal->signature_handlers) {
       p(sig_ctx);
+    }
+    /* ml1033: say what the filter did. Zeroing an interpolant the vertex stage
+     * DOES write corrupts shading silently, so this must never be inferred --
+     * a healthy shader zeroes few or none, and "zeroed most of them" is the
+     * signature of a broken match. */
+    if (have_vertex_interface && sig_ctx.ps_inputs_zeroed) {
+      static unsigned reported;
+      unsigned n = ++reported;
+      if (n <= 24 || (n % 128) == 0)
+        fprintf(
+          stderr,
+          "[airconv] ml1033 PS zero-filled %u of %u interpolants the paired VS "
+          "does not write (VS writes %u): %s\n",
+          sig_ctx.ps_inputs_zeroed, sig_ctx.ps_inputs_seen,
+          (unsigned)provided_interpolants.size(),
+          sig_ctx.ps_inputs_zeroed_names.c_str()
+        );
     }
   }
   if (pso_sample_mask != 0xffffffff) {
@@ -481,13 +524,7 @@ llvm::Error convert_dxbc_pixel_shader(
   auto epilogue_bb = llvm::BasicBlock::Create(context, "epilogue", function);
   llvm::IRBuilder<> builder(entry_bb);
   llvm::raw_null_ostream nulldbg{};
-  llvm::air::AIRBuilder air(
-      {
-          .sampleNaNToZero = bool(shader_flags & SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO),
-          .defuseFma = bool(shader_flags & SM50_SHADER_FLAG_DEFUSE_FMA),
-      },
-      builder, nulldbg
-  );
+  llvm::air::AIRBuilder air(builder, nulldbg);
 
   setup_metal_version(module, metal_version);
 
@@ -558,11 +595,9 @@ llvm::Error convert_dxbc_compute_shader(
   auto shader_info = &(pShaderInternal->shader_info);
 
   SM50_SHADER_METAL_VERSION metal_version = SM50_SHADER_METAL_310;
-  SM50_SHADER_FLAG shader_flags = {};
   SM50_SHADER_COMMON_DATA *sm50_common = nullptr;
   if (args_get_data<SM50_SHADER_COMMON, SM50_SHADER_COMMON_DATA>(pArgs, &sm50_common)) {
     metal_version = sm50_common->metal_version;
-    shader_flags = sm50_common->flags;
   }
 
   IREffect prologue([](auto) { return std::monostate(); });
@@ -594,13 +629,7 @@ llvm::Error convert_dxbc_compute_shader(
   auto epilogue_bb = llvm::BasicBlock::Create(context, "epilogue", function);
   llvm::IRBuilder<> builder(entry_bb);
   llvm::raw_null_ostream nulldbg{};
-  llvm::air::AIRBuilder air(
-      {
-          .sampleNaNToZero = bool(shader_flags & SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO),
-          .defuseFma = bool(shader_flags & SM50_SHADER_FLAG_DEFUSE_FMA),
-      },
-      builder, nulldbg
-  );
+  llvm::air::AIRBuilder air(builder, nulldbg);
 
   setup_metal_version(module, metal_version);
   setup_temp_register(shader_info, resource_map, types, module, builder);
@@ -660,11 +689,9 @@ llvm::Error convert_dxbc_vertex_shader(
        gs_passthrough->RasterizationDisabled) ||
       (vertex_so != nullptr);
   SM50_SHADER_METAL_VERSION metal_version = SM50_SHADER_METAL_310;
-  SM50_SHADER_FLAG shader_flags = {};
   SM50_SHADER_COMMON_DATA *sm50_common = nullptr;
   if (args_get_data<SM50_SHADER_COMMON, SM50_SHADER_COMMON_DATA>(pArgs, &sm50_common)) {
     metal_version = sm50_common->metal_version;
-    shader_flags = sm50_common->flags;
   }
 
   IREffect prologue([](auto) { return std::monostate(); });
@@ -690,7 +717,7 @@ llvm::Error convert_dxbc_vertex_shader(
     for (auto& out : pShaderInternal->output_signature) {
       if(out.isSystemValue()) continue;
       func_signature.DefineOutput(air::OutputVertex{
-        .user = out.consistentAttributeName(),
+        .user = out.fullSemanticString(),
         .type = to_msl_type(out.componentType()),
       });
     }
@@ -777,13 +804,7 @@ llvm::Error convert_dxbc_vertex_shader(
   auto epilogue_bb = llvm::BasicBlock::Create(context, "epilogue", function);
   llvm::IRBuilder<> builder(entry_bb);
   llvm::raw_null_ostream nulldbg{};
-  llvm::air::AIRBuilder air(
-      {
-          .sampleNaNToZero = bool(shader_flags & SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO),
-          .defuseFma = bool(shader_flags & SM50_SHADER_FLAG_DEFUSE_FMA),
-      },
-      builder, nulldbg
-  );
+  llvm::air::AIRBuilder air(builder, nulldbg);
 
   setup_metal_version(module, metal_version);
 
@@ -986,7 +1007,7 @@ bool CheckGSSignatureIsPassThrough(
   num_input = input.GetNumParameters();
   num_output = output.Signature(0)->GetNumParameters();
   if (num_output > num_input) {
-    // at least it is a non-trivial shader that generates new data
+    // at least it is a non-trival shader that generates new data
     return false;
   }
   bool has_match_record;
@@ -1022,7 +1043,7 @@ bool CheckGSSignatureIsPassThrough(
   return true;
 };
 
-AIRCONV_API int SM50Initialize(
+static int parse_shader(
   const void *pBytecode, size_t BytecodeSize, sm50_shader_t *ppShader,
   MTL_SHADER_REFLECTION *pRefl, sm50_error_t *ppError
 ) {
@@ -1078,6 +1099,7 @@ AIRCONV_API int SM50Initialize(
 
   auto sm50_shader = new SM50ShaderInternal();
   sm50_shader->shader_type = CodeParser.ShaderType();
+  sm50_shader->madeira_sm_major = CodeParser.ShaderMajorVersion(); /* madeira-bcd: vertex fetch bounds */
   auto shader_info = &(sm50_shader->shader_info);
 
   {
@@ -1358,6 +1380,47 @@ AIRCONV_API int SM50Initialize(
   return 0;
 };
 
+AIRCONV_API int SM50Initialize(
+  const void *pBytecode, size_t BytecodeSize, sm50_shader_t *ppShader,
+  MTL_SHADER_REFLECTION *pRefl, sm50_error_t *ppError
+) {
+  int ret = parse_shader(pBytecode, BytecodeSize, ppShader, pRefl, ppError);
+  if (ret)
+    return ret;
+  /* A shader lives as long as the pipeline cache keeps it, i.e. as long as the
+   * device, but its parsed program (decoded instructions, signature handlers)
+   * is only needed while a variant is compiled and is several times the size of
+   * the bytecode. Keep the bytecode and parse it again per compilation. */
+  auto sm50_shader = (dxmt::dxbc::SM50ShaderInternal *)*ppShader;
+  sm50_shader->bytecode.assign(
+    (const uint8_t *)pBytecode, (const uint8_t *)pBytecode + BytecodeSize
+  );
+  decltype(sm50_shader->bbs)().swap(sm50_shader->bbs);
+  decltype(sm50_shader->signature_handlers)().swap(sm50_shader->signature_handlers);
+  return 0;
+}
+
+namespace dxmt::dxbc {
+
+SM50ShaderInternal *
+with_parsed_program(SM50ShaderInternal *shader, std::unique_ptr<SM50ShaderInternal> &hold) {
+  if (!shader || shader->bytecode.empty())
+    return shader;
+  sm50_shader_t parsed = nullptr;
+  sm50_error_t err = nullptr;
+  // with a reflection, as all callers of SM50Initialize pass one: it adjusts
+  // the hull shader limits the compilation reads
+  MTL_SHADER_REFLECTION refl = {};
+  if (parse_shader(shader->bytecode.data(), shader->bytecode.size(), &parsed, &refl, &err)) {
+    SM50FreeError(err);
+    return nullptr;
+  }
+  hold.reset((SM50ShaderInternal *)parsed);
+  return hold.get();
+}
+
+} // namespace dxmt::dxbc
+
 AIRCONV_API void SM50GetArgumentsInfo(
   sm50_shader_t pShader, struct MTL_SM50_SHADER_ARGUMENT *pConstantBuffers,
   struct MTL_SM50_SHADER_ARGUMENT *pArguments
@@ -1375,6 +1438,65 @@ AIRCONV_API void SM50GetArgumentsInfo(
       sm50_shader->args_reflection.size() *
         sizeof(struct MTL_SM50_SHADER_ARGUMENT)
     );
+}
+
+/* ml1008: see MTL_SM50_RANGE_INFO. Iterates the SAME reflection arrays the
+ * encoder consumes, in the SAME order, and joins each entry with its parsed
+ * declaration record -- so record i here describes reflected argument i, and
+ * Flags/StructurePtrOffset cannot drift from what the encoder was told. The
+ * range identity (space, lower_bound, size) was always parsed; it was simply
+ * unreachable from outside the compiler. */
+AIRCONV_API uint32_t SM50GetRangeInfo(
+  sm50_shader_t pShader, struct MTL_SM50_RANGE_INFO *pRanges, uint32_t Capacity
+) {
+  auto sm50_shader = (dxmt::dxbc::SM50ShaderInternal *)pShader;
+  auto &info = sm50_shader->shader_info;
+  uint32_t total = 0;
+
+  auto emit = [&](const MTL_SM50_SHADER_ARGUMENT &arg, uint32_t is_cb_table) {
+    const dxmt::dxbc::ResourceRange *r = nullptr;
+    switch (arg.Type) {
+    case SM50BindingType::ConstantBuffer: {
+      auto it = info.cbufferMap.find(arg.SM50BindingSlot);
+      if (it != info.cbufferMap.end()) r = &it->second.range;
+      break;
+    }
+    case SM50BindingType::Sampler: {
+      auto it = info.samplerMap.find(arg.SM50BindingSlot);
+      if (it != info.samplerMap.end()) r = &it->second.range;
+      break;
+    }
+    case SM50BindingType::SRV: {
+      auto it = info.srvMap.find(arg.SM50BindingSlot);
+      if (it != info.srvMap.end()) r = &it->second.range;
+      break;
+    }
+    case SM50BindingType::UAV: {
+      auto it = info.uavMap.find(arg.SM50BindingSlot);
+      if (it != info.uavMap.end()) r = &it->second.range;
+      break;
+    }
+    }
+    if (pRanges && total < Capacity) {
+      auto &o = pRanges[total];
+      o.Type = arg.Type;
+      o.RangeID = arg.SM50BindingSlot;
+      /* A missing declaration record cannot happen for a reflected argument,
+       * but report it as an unbounded range in space ~0 rather than silently
+       * as b0/space0 -- the caller refuses those, which is the safe direction. */
+      o.RegisterSpace = r ? r->space : ~0u;
+      o.LowerBound = r ? r->lower_bound : ~0u;
+      o.RangeSize = r ? r->size : ~0u;
+      o.StructurePtrOffset = arg.StructurePtrOffset;
+      o.Flags = (uint32_t)arg.Flags;
+      o.IsConstantBufferTable = is_cb_table;
+    }
+    total++;
+  };
+
+  for (auto &arg : sm50_shader->args_reflection_cbuffer) emit(arg, 1);
+  for (auto &arg : sm50_shader->args_reflection) emit(arg, 0);
+  return total;
 }
 
 AIRCONV_API void SM50Destroy(sm50_shader_t pShader) {
@@ -1395,6 +1517,14 @@ AIRCONV_API int SM50Compile(
   llvm::raw_svector_ostream errorOut(errorObj->buf);
   if (ppBitcode == nullptr) {
     errorOut << "ppBitcode can not be null\0";
+    *ppError = (sm50_error_t)errorObj;
+    return 1;
+  }
+
+  std::unique_ptr<dxbc::SM50ShaderInternal> hold_pShader;
+  pShader = dxbc::with_parsed_program((dxbc::SM50ShaderInternal *)pShader, hold_pShader);
+  if (!pShader) {
+    errorOut << "Invalid DXBC bytecode\0";
     *ppError = (sm50_error_t)errorObj;
     return 1;
   }
@@ -1460,6 +1590,16 @@ AIRCONV_API int SM50CompileTessellationPipelineHull(
     return 1;
   }
 
+  std::unique_ptr<dxbc::SM50ShaderInternal> hold_pVertexShader;
+  std::unique_ptr<dxbc::SM50ShaderInternal> hold_pHullShader;
+  pVertexShader = dxbc::with_parsed_program((dxbc::SM50ShaderInternal *)pVertexShader, hold_pVertexShader);
+  pHullShader = dxbc::with_parsed_program((dxbc::SM50ShaderInternal *)pHullShader, hold_pHullShader);
+  if (!pVertexShader || !pHullShader) {
+    errorOut << "Invalid DXBC bytecode\0";
+    *ppError = (sm50_error_t)errorObj;
+    return 1;
+  }
+
   // pArgs is ignored for now
   LLVMContext context;
 
@@ -1520,6 +1660,16 @@ AIRCONV_API int SM50CompileTessellationPipelineDomain(
   llvm::raw_svector_ostream errorOut(errorObj->buf);
   if (ppBitcode == nullptr) {
     errorOut << "ppBitcode can not be null\0";
+    *ppError = (sm50_error_t)errorObj;
+    return 1;
+  }
+
+  std::unique_ptr<dxbc::SM50ShaderInternal> hold_pHullShader;
+  std::unique_ptr<dxbc::SM50ShaderInternal> hold_pDomainShader;
+  pHullShader = dxbc::with_parsed_program((dxbc::SM50ShaderInternal *)pHullShader, hold_pHullShader);
+  pDomainShader = dxbc::with_parsed_program((dxbc::SM50ShaderInternal *)pDomainShader, hold_pDomainShader);
+  if (!pHullShader || !pDomainShader) {
+    errorOut << "Invalid DXBC bytecode\0";
     *ppError = (sm50_error_t)errorObj;
     return 1;
   }
@@ -1589,6 +1739,16 @@ AIRCONV_API int SM50CompileGeometryPipelineVertex(
     return 1;
   }
 
+  std::unique_ptr<dxbc::SM50ShaderInternal> hold_pVertexShader;
+  std::unique_ptr<dxbc::SM50ShaderInternal> hold_pGeometryShader;
+  pVertexShader = dxbc::with_parsed_program((dxbc::SM50ShaderInternal *)pVertexShader, hold_pVertexShader);
+  pGeometryShader = dxbc::with_parsed_program((dxbc::SM50ShaderInternal *)pGeometryShader, hold_pGeometryShader);
+  if (!pVertexShader || !pGeometryShader) {
+    errorOut << "Invalid DXBC bytecode\0";
+    *ppError = (sm50_error_t)errorObj;
+    return 1;
+  }
+
   // pArgs is ignored for now
   LLVMContext context;
 
@@ -1648,6 +1808,16 @@ AIRCONV_API int SM50CompileGeometryPipelineGeometry(
   llvm::raw_svector_ostream errorOut(errorObj->buf);
   if (ppBitcode == nullptr) {
     errorOut << "ppBitcode can not be null\0";
+    *ppError = (sm50_error_t)errorObj;
+    return 1;
+  }
+
+  std::unique_ptr<dxbc::SM50ShaderInternal> hold_pVertexShader;
+  std::unique_ptr<dxbc::SM50ShaderInternal> hold_pGeometryShader;
+  pVertexShader = dxbc::with_parsed_program((dxbc::SM50ShaderInternal *)pVertexShader, hold_pVertexShader);
+  pGeometryShader = dxbc::with_parsed_program((dxbc::SM50ShaderInternal *)pGeometryShader, hold_pGeometryShader);
+  if (!pVertexShader || !pGeometryShader) {
+    errorOut << "Invalid DXBC bytecode\0";
     *ppError = (sm50_error_t)errorObj;
     return 1;
   }

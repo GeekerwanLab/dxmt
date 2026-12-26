@@ -51,7 +51,7 @@ CaptureState::scheduleNextFrameCapture(uint64_t next) {
 
 bool
 CaptureState::shouldCaptureNextFrame() {
-#ifdef _WIN32
+#ifndef DXMT_NATIVE
   if (state != State::Idle)
     return false;
   SHORT state_ = GetAsyncKeyState(VK_F10);

@@ -4,6 +4,7 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <unordered_set>
 #include <unordered_map>
 #include <variant>
 #include <vector>
@@ -35,7 +36,7 @@ struct ShaderResourceViewInfo {
   bool sampled = false;
   bool compared = false; // therefore we use depth texture!
 
-  uint32_t structure_stride = 0;
+  uint32_t strucure_stride = 0;
   uint32_t arg_index;
   uint32_t arg_metadata_index;
 };
@@ -49,7 +50,7 @@ struct UnorderedAccessViewInfo {
   bool rasterizer_order = false;
   bool with_counter = false;
 
-  uint32_t structure_stride = 0;
+  uint32_t strucure_stride = 0;
   uint32_t arg_index;
   uint32_t arg_metadata_index;
   uint32_t arg_counter_index;
@@ -259,6 +260,9 @@ template <typename S> IREffect make_effect_bind(S &&fs) {
   });
 }
 
+/* ml1031: zero an input register the paired vertex stage never writes. */
+IREffect init_input_reg_zero(uint32_t to_reg, uint32_t mask, bool is_int);
+
 IREffect store_at_vec4_array_masked(
   llvm::Value *array, pvalue index, pvalue maybe_vec4, uint32_t mask
 );
@@ -277,6 +281,8 @@ std::function<IRValue(pvalue)>
 pop_output_reg(uint32_t from_reg, uint32_t mask, uint32_t to_element);
 
 std::function<IRValue(pvalue)>
+pop_output_reg_fill(uint32_t from_reg, uint32_t mask, uint32_t to_element);
+std::function<IRValue(pvalue)>
 pop_output_reg_fix_unorm(uint32_t from_reg, uint32_t mask, uint32_t to_element);
 
 std::function<IRValue(pvalue)>
@@ -284,10 +290,11 @@ pop_output_reg_sanitize_pos(uint32_t from_reg, uint32_t mask, uint32_t to_elemen
 
 IREffect pull_vertex_input(
   air::FunctionSignatureBuilder &func_signature, uint32_t to_reg, uint32_t mask,
-  SM50_IA_INPUT_ELEMENT element_info, uint32_t slot_mask
+  SM50_IA_INPUT_ELEMENT element_info, uint32_t slot_mask,
+  bool madeira_sm4 = false /* madeira-bcd: vertex fetch bounds */
 );
 
-IREffect pop_mesh_output_render_target_array_index(uint32_t from_reg, uint32_t mask, pvalue primitive_id);
+IREffect pop_mesh_output_render_taget_array_index(uint32_t from_reg, uint32_t mask, pvalue primitive_id);
 IREffect pop_mesh_output_viewport_array_index(uint32_t from_reg, uint32_t mask, pvalue primitive_id);
 IREffect pop_mesh_output_position(uint32_t from_reg, uint32_t mask, pvalue vertex_id);
 IREffect
@@ -335,13 +342,21 @@ struct SignatureContext {
   bool skip_vertex_output;
   uint32_t pull_mode_reg_mask;
   uint32_t unorm_output_reg_mask;
+  /* ml1031: names the paired vertex stage actually writes. nullptr => do not
+   * filter (pre-ml1031 behaviour). */
+  const std::unordered_set<std::string> *provided_interpolants;
+  /* ml1033: what the filter actually DID, so a misfire is visible. */
+  unsigned ps_inputs_seen;
+  unsigned ps_inputs_zeroed;
+  std::string ps_inputs_zeroed_names;
 
   SignatureContext(
     IREffect &prologue, IRValue &epilogue, air::FunctionSignatureBuilder &func_signature, io_binding_map &resource
   )
       : prologue(prologue), epilogue(epilogue), func_signature(func_signature), resource(resource), ia_layout(nullptr),
         dual_source_blending(false), disable_depth_output(false), skip_vertex_output(false), pull_mode_reg_mask(0),
-        unorm_output_reg_mask(0){};
+        unorm_output_reg_mask(0), provided_interpolants(nullptr), ps_inputs_seen(0),
+        ps_inputs_zeroed(0){};
 };
 
 struct MeshOutputContext {
@@ -378,10 +393,6 @@ public:
     return semantic_name_ + std::to_string(semantic_index_);
   }
 
-  std::string consistentAttributeName() const {
-    return "reg" + std::to_string(register_) + "_" + std::to_string(std::countr_zero(mask_ & 0xFu));
-  }
-
   uint32_t stream() const { return stream_; }
 
   uint32_t mask() const { return mask_; }
@@ -413,7 +424,11 @@ public:
   std::vector<Signature> output_signature;
   std::vector<std::unique_ptr<BasicBlock>> bbs;
   std::vector<std::function<void(SignatureContext &)>> signature_handlers;
+  /* SM50Initialize drops bbs and signature_handlers and keeps the bytecode;
+   * see with_parsed_program */
+  std::vector<uint8_t> bytecode;
   microsoft::D3D10_SB_TOKENIZED_PROGRAM_TYPE shader_type;
+  uint32_t madeira_sm_major = 5; /* madeira-bcd: vertex fetch bounds */
   /* for domain shader, it refers to patch constant input count */
   uint32_t max_input_register = 0;
   uint32_t max_output_register = 0;
@@ -431,7 +446,6 @@ public:
   std::vector<PatchConstantScalarInfo> patch_constant_scalars;
   uint32_t hull_maximum_threads_per_patch = 0;
   std::vector<ScalarInfo> clip_distance_scalars;
-  std::vector<ScalarInfo> cull_distance_scalars;
   microsoft::D3D10_SB_PRIMITIVE gs_input_primitive = {};
   std::vector<std::function<IREffect(MeshOutputContext &)>> mesh_output_handlers;
   uint32_t num_mesh_vertex_data = 0;
@@ -472,7 +486,7 @@ void setup_binding_table(
   uint32_t argbuffer_slot = kArgumentBufferBindIndex
 );
 
-void setup_metal_version(llvm::Module &module, SM50_SHADER_METAL_VERSION metal_version);
+void setup_metal_version(llvm::Module &module, SM50_SHADER_METAL_VERSION metal_verison);
 
 void setup_temp_register(
   const ShaderInfo *shader_info, io_binding_map &resource_map,
@@ -506,6 +520,12 @@ llvm::Error convert_dxbc_tesselator_domain_shader(
     SM50ShaderInternal *pShaderInternal, const char *name, SM50ShaderInternal *pHullStage, llvm::LLVMContext &context,
     llvm::Module &module, SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs
 );
+
+/* The convert_* functions need the parsed program, which SM50Initialize does
+ * not keep. Returns `shader` if it still has it, otherwise parses its bytecode
+ * again into `hold` and returns that (nullptr if parsing fails). */
+SM50ShaderInternal *
+with_parsed_program(SM50ShaderInternal *shader, std::unique_ptr<SM50ShaderInternal> &hold);
 
 template <SM50_SHADER_COMPILATION_ARGUMENT_TYPE data_e, typename data_t>
 bool

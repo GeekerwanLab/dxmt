@@ -4,6 +4,7 @@
 #include "d3d11_resource.hpp"
 #include "d3d11_1.h"
 #include "util_math.hpp"
+#include "util_env.hpp"
 
 namespace dxmt {
 
@@ -344,13 +345,15 @@ CreateMTLTextureDescriptorInternal(
   }
   pDescOut->pixel_format = ORIGINAL_FORMAT(metal_format.PixelFormat);
 
-  WMTTextureUsage metal_usage = WMTTextureUsageShaderRead;
+  WMTTextureUsage metal_usage = (WMTTextureUsage)0; // actually corresponding to BindFlags
 
   if (BindFlags & (D3D11_BIND_CONSTANT_BUFFER | D3D11_BIND_VERTEX_BUFFER |
                    D3D11_BIND_INDEX_BUFFER | D3D11_BIND_STREAM_OUTPUT)) {
     ERR("CreateMTLTextureDescriptorInternal: invalid bind flags");
     return E_FAIL;
   } else {
+    if (BindFlags & D3D11_BIND_SHADER_RESOURCE)
+      metal_usage |= WMTTextureUsageShaderRead;
     if (BindFlags & (D3D11_BIND_RENDER_TARGET | D3D11_BIND_DEPTH_STENCIL))
       metal_usage |= WMTTextureUsageRenderTarget;
     if (BindFlags & D3D11_BIND_UNORDERED_ACCESS) {
@@ -367,8 +370,21 @@ CreateMTLTextureDescriptorInternal(
   }
 
   if (metal_format.Flag & MTL_DXGI_FORMAT_TYPELESS) {
-    // well this is necessary for passing validation layer
-    metal_usage |= WMTTextureUsagePixelFormatView;
+    /* Playport: pixelFormatView turns off Apple's lossless framebuffer
+     * compression (GPU family 5 and later), and Unity makes its render
+     * textures TYPELESS, so every full-screen pass paid uncompressed
+     * bandwidth. Metal needs the flag only for a view that changes the
+     * component layout; a colour typeless family keeps the layout (UNORM,
+     * SNORM, UINT, SINT, and sRGB, which needs no flag). Depth/stencil
+     * (plane views) and block-compressed formats keep it.
+     * DXMT_TYPELESS_COMPRESSION=1 opts in; DXMT_TYPELESS_PFV=1 restores
+     * the flag on every typeless format. */
+    static const bool compression = env::getEnvVar("DXMT_TYPELESS_COMPRESSION") == "1";
+    static const bool always_pfv = env::getEnvVar("DXMT_TYPELESS_PFV") == "1";
+    if (!compression || always_pfv ||
+        (metal_format.Flag & (MTL_DXGI_FORMAT_DEPTH_PLANER | MTL_DXGI_FORMAT_STENCIL_PLANER |
+                              MTL_DXGI_FORMAT_BC)))
+      metal_usage |= WMTTextureUsagePixelFormatView;
   }
 
   if (metal_format.Flag & (MTL_DXGI_FORMAT_DEPTH_PLANER | MTL_DXGI_FORMAT_STENCIL_PLANER)) {
@@ -433,9 +449,26 @@ CreateMTLTextureDescriptorInternal(
     } else {
       if (SampleCount > 1) {
         if (!pDevice->GetMTLDevice().supportsTextureSampleCount(SampleCount)) {
-          ERR("CreateMTLTextureDescriptorInternal: sample count ", SampleCount,
-              " is not supported.");
-          return E_INVALIDARG;
+          /* ml868: Apple GPUs stop at 4 samples and an engine may ask for 8
+           * without consulting CheckMultisampleQualityLevels (UE5 did, and
+           * the E_INVALIDARG became a fatal on its rendering thread). Clamp
+           * to the largest count the device has, the way a driver would; only
+           * a device with no multisampling at all still refuses. */
+          UINT alt = SampleCount;
+          while (alt > 1 && !pDevice->GetMTLDevice().supportsTextureSampleCount(alt))
+            alt >>= 1;
+          if (alt <= 1) {
+            ERR("CreateMTLTextureDescriptorInternal: sample count ", SampleCount,
+                " is not supported.");
+            return E_INVALIDARG;
+          }
+          static bool said = false;
+          if (!said) {
+            said = true;
+            ERR("CreateMTLTextureDescriptorInternal: sample count ", SampleCount,
+                " is not supported; using ", alt, " (reported once)");
+          }
+          SampleCount = alt;
         }
         if (ArraySize > 1) {
           pDescOut->type = WMTTextureType2DMultisampleArray;
@@ -616,12 +649,12 @@ GetLinearTextureLayout(
   GetMipmapSize(&Desc, level, &w, &h, &d);
   if (metal_format.Flag & MTL_DXGI_FORMAT_BC) {
     D3D11_ASSERT(w != 0 && h != 0);
-    auto w_physical = align(w, 4);
-    auto h_physical = align(h, 4);
-    auto aligned_bytes_per_row = metal_format.BytesPerTexel * w_physical >> 2;
+    auto w_phisical = align(w, 4);
+    auto h_phisical = align(h, 4);
+    auto aligned_bytes_per_row = metal_format.BytesPerTexel * w_phisical >> 2;
     BytesPerRow = aligned_bytes_per_row; // 1 row of block is 4 row of pixel
-    BytesPerImage = aligned_bytes_per_row * h_physical >> 2;
-    BytesPerSlice = aligned_bytes_per_row * h_physical >> 2;
+    BytesPerImage = aligned_bytes_per_row * h_phisical >> 2;
+    BytesPerSlice = aligned_bytes_per_row * h_phisical >> 2;
     return S_OK;
   }
   auto bytes_per_row_unaligned = metal_format.BytesPerTexel * w;
@@ -661,12 +694,12 @@ GetLinearTextureLayout(
   GetMipmapSize(&Desc, level, &w, &h, &d);
   if (metal_format.Flag & MTL_DXGI_FORMAT_BC) {
     D3D11_ASSERT(w != 0 && h != 0);
-    auto w_physical = align(w, 4);
-    auto h_physical = align(h, 4);
-    auto aligned_bytes_per_row = metal_format.BytesPerTexel * w_physical >> 2;
+    auto w_phisical = align(w, 4);
+    auto h_phisical = align(h, 4);
+    auto aligned_bytes_per_row = metal_format.BytesPerTexel * w_phisical >> 2;
     BytesPerRow = aligned_bytes_per_row; // 1 row of block is 4 row of pixel
-    BytesPerImage = aligned_bytes_per_row * h_physical >> 2;
-    BytesPerSlice = aligned_bytes_per_row * h_physical * d >> 2;
+    BytesPerImage = aligned_bytes_per_row * h_phisical >> 2;
+    BytesPerSlice = aligned_bytes_per_row * h_phisical * d >> 2;
     return S_OK;
   }
   auto bytes_per_row_unaligned = metal_format.BytesPerTexel * w;

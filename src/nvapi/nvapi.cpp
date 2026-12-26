@@ -6,6 +6,7 @@
 #include "util_string.hpp"
 #include "winemetal.h"
 #include "wsi_monitor.hpp"
+#include <cstdlib>
 #include <string>
 #define __NVAPI_EMPTY_SAL
 #include "nvapi.h"
@@ -17,6 +18,23 @@ namespace dxmt {
 Logger Logger::s_instance("nvapi.log");
 
 static std::atomic_uint32_t s_initialization_count = 0;
+
+/*
+ * The caller's NvAPI_ShortString is not zeroed, so the copy has to end in a NUL
+ */
+static void
+CopyShortString(NvAPI_ShortString dst, const std::string &src) {
+  size_t size = std::min<size_t>(src.size(), NVAPI_SHORT_STRING_MAX - 1);
+  memcpy(dst, src.c_str(), size);
+  dst[size] = '\0';
+}
+
+/*
+ * Driver 581.57 (branch r580_00), the same driver the display adapter's registry
+ * entry names; titles that check for a minimum driver accept it
+ */
+static constexpr NvU32 kDriverVersion = 58157;
+static constexpr const char *kDriverBranch = "r580_00";
 
 NVAPI_INTERFACE
 NvAPI_Initialize() {
@@ -38,20 +56,20 @@ NvAPI_Unload() {
 NVAPI_INTERFACE
 NvAPI_SYS_GetDriverAndBranchVersion(NvU32 *pDriverVersion,
                                     NvAPI_ShortString szBuildBranchString) {
-  std::string build_str = std::format("r{}_000", NVAPI_SDK_VERSION);
+  std::string build_str = kDriverBranch;
 
   if (!pDriverVersion || !szBuildBranchString)
     return NVAPI_INVALID_ARGUMENT;
 
-  memcpy(szBuildBranchString, build_str.c_str(), build_str.size());
-  *pDriverVersion = 99999;
+  CopyShortString(szBuildBranchString, build_str);
+  *pDriverVersion = kDriverVersion;
 
   return NVAPI_OK;
 }
 
 NVAPI_INTERFACE
 NvAPI_GetDisplayDriverVersion(NvDisplayHandle hNvDisplay, NV_DISPLAY_DRIVER_VERSION *pVersion) {
-  std::string build_str = std::format("r{}_000", NVAPI_SDK_VERSION);
+  std::string build_str = kDriverBranch;
   std::string adapter_str = "NVIDIA GeForce RTX";
 
   if (!pVersion)
@@ -60,10 +78,10 @@ NvAPI_GetDisplayDriverVersion(NvDisplayHandle hNvDisplay, NV_DISPLAY_DRIVER_VERS
   if (pVersion->version != NV_DISPLAY_DRIVER_VERSION_VER)
     return NVAPI_INCOMPATIBLE_STRUCT_VERSION;
 
-  pVersion->drvVersion = 99999;
+  pVersion->drvVersion = kDriverVersion;
   pVersion->bldChangeListNum = 0;
-  memcpy(pVersion->szBuildBranchString, build_str.c_str(), build_str.size());
-  memcpy(pVersion->szAdapterString, adapter_str.c_str(), adapter_str.size());
+  CopyShortString(pVersion->szBuildBranchString, build_str);
+  CopyShortString(pVersion->szAdapterString, adapter_str);
 
   return NVAPI_OK;
 }
@@ -75,7 +93,7 @@ NvAPI_GetInterfaceVersionString(NvAPI_ShortString szDesc) {
   if (!szDesc)
     return NVAPI_INVALID_ARGUMENT;
 
-  memcpy(szDesc, version_str.c_str(), version_str.size());
+  CopyShortString(szDesc, version_str);
 
   return NVAPI_OK;
 }
@@ -201,6 +219,19 @@ NVAPI_INTERFACE NvAPI_D3D11_SetNvShaderExtnSlot(__in IUnknown *pDev,
   return NVAPI_OK;
 }
 
+static bool
+IsPrimaryAdapterName(const char *name) {
+  DISPLAY_DEVICEA device = {};
+  device.cb = sizeof(device);
+  for (DWORD i = 0; name && EnumDisplayDevicesA(nullptr, i, &device, 0); i++) {
+    if ((device.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE) && !_stricmp(device.DeviceName, name))
+      return true;
+    device = {};
+    device.cb = sizeof(device);
+  }
+  return false;
+}
+
 NVAPI_INTERFACE
 NvAPI_DISP_GetDisplayIdByDisplayName(const char *displayName, NvU32 *displayId) {
   struct MonitorEnumInfo {
@@ -233,6 +264,16 @@ NvAPI_DISP_GetDisplayIdByDisplayName(const char *displayName, NvU32 *displayId) 
       reinterpret_cast<LPARAM>(&info)
   );
 
+  /*
+   * The GDI name of the primary adapter (what DXGI_OUTPUT_DESC and
+   * EnumDisplayDevices report) is the primary display, even when user32
+   * names its monitor differently
+   */
+  if (!info.handle && IsPrimaryAdapterName(displayName)) {
+    *displayId = WMTGetPrimaryDisplayId();
+    return NVAPI_OK;
+  }
+
   if (!info.handle)
     return NVAPI_NVIDIA_DEVICE_NOT_FOUND;
 
@@ -259,6 +300,23 @@ NvAPI_D3D_SetResourceHint(
    * SLI related API, just do nothing
    */
   return NVAPI_OK;
+}
+
+/* madeira-bcd (2026-11-07, The Last of Us Part I): the game asks for its GPU's performance information with a null
+ * physical GPU handle. Those calls were refused (NVAPI_INVALID_ARGUMENT) and the game asserted in
+ * ndgi::Adapter::InitPerfInfo. A null handle now names the first (on iOS the only) GPU, in the per-GPU calls below that
+ * refused it; a call with a handle is answered as before. Logged once per call. */
+static NvPhysicalGpuHandle
+madeira_nv_null_gpu(NvPhysicalGpuHandle h, const char *call) {
+  if (h)
+    return h;
+  auto devices = WMT::CopyAllDevices();
+  if (devices.count() == 0)
+    return h;
+  static std::atomic<unsigned> logged{0};
+  if (logged.fetch_add(1, std::memory_order_relaxed) < 16)
+    Logger::info(str::format("[nvapi] ", call, " with a null handle: answered for the first GPU"));
+  return (NvPhysicalGpuHandle)devices.object(0).registryID();
 }
 
 NVAPI_INTERFACE
@@ -517,11 +575,32 @@ NvAPI_GPU_GetAllClockFrequencies(__in NvPhysicalGpuHandle hPhysicalGPU,
   if (!pClkFreqs)
     return NVAPI_INVALID_ARGUMENT;
 
-  return NVAPI_NOT_SUPPORTED;
+  NvU32 version = pClkFreqs->version;
+  switch (version) {
+  case NV_GPU_CLOCK_FREQUENCIES_VER_1:
+  case NV_GPU_CLOCK_FREQUENCIES_VER_2:
+  case NV_GPU_CLOCK_FREQUENCIES_VER_3:
+    break;
+  default:
+    return NVAPI_INCOMPATIBLE_STRUCT_VERSION;
+  }
+
+  // NVIDIA GeForce RTX 4090: base 2235 MHz, boost 2520 MHz, memory 10501 MHz (in kHz)
+  // V1 has no clock type and reports the current clocks
+  bool boost = version != NV_GPU_CLOCK_FREQUENCIES_VER_1 &&
+               pClkFreqs->ClockType == NV_GPU_CLOCK_FREQUENCIES_BOOST_CLOCK;
+  memset(pClkFreqs->domain, 0, sizeof(pClkFreqs->domain));
+  pClkFreqs->domain[NVAPI_GPU_PUBLIC_CLOCK_GRAPHICS].bIsPresent = 1;
+  pClkFreqs->domain[NVAPI_GPU_PUBLIC_CLOCK_GRAPHICS].frequency = boost ? 2520000 : 2235000;
+  pClkFreqs->domain[NVAPI_GPU_PUBLIC_CLOCK_MEMORY].bIsPresent = 1;
+  pClkFreqs->domain[NVAPI_GPU_PUBLIC_CLOCK_MEMORY].frequency = 10501000;
+
+  return NVAPI_OK;
 }
 
 NVAPI_INTERFACE
 NvAPI_GPU_GetArchInfo(NvPhysicalGpuHandle hPhysicalGpu, NV_GPU_ARCH_INFO *pGpuArchInfo) {
+  hPhysicalGpu = madeira_nv_null_gpu(hPhysicalGpu, "GPU_GetArchInfo");
   if (!hPhysicalGpu || !pGpuArchInfo)
     return NVAPI_INVALID_ARGUMENT;
 
@@ -548,14 +627,24 @@ NvAPI_GPU_GetArchInfo(NvPhysicalGpuHandle hPhysicalGpu, NV_GPU_ARCH_INFO *pGpuAr
 
 NVAPI_INTERFACE
 NvAPI_GPU_GetGpuCoreCount(NvPhysicalGpuHandle hPhysicalGpu, NvU32 *pCount) {
-  if (!hPhysicalGpu || !pCount)
+  if (!pCount) {
+    Logger::info(str::format("[nvapi] GetGpuCoreCount refused: no count pointer (handle=", (void *)hPhysicalGpu, ")"));
     return NVAPI_INVALID_ARGUMENT;
+  }
+  /* madeira-bcd (2026-11-07, The Last of Us Part I): a null handle is the one GPU there is. That call was refused
+   * (NVAPI_INVALID_ARGUMENT) and the game's ndgi::Adapter::InitPerfInfo asserted on it; every other handle was
+   * answered before and still is. */
+  if (!hPhysicalGpu)
+    Logger::info("[nvapi] GetGpuCoreCount with a null handle: answered for the one GPU");
 
-  return NVAPI_NOT_SUPPORTED;
+  // NVIDIA GeForce RTX 4090
+  *pCount = 16384;
+  return NVAPI_OK;
 }
 
 NVAPI_INTERFACE
 NvAPI_GPU_GetBusId(NvPhysicalGpuHandle hPhysicalGpu, NvU32 *pBusId) {
+  hPhysicalGpu = madeira_nv_null_gpu(hPhysicalGpu, "GPU_GetBusId");
   if (!hPhysicalGpu || !pBusId)
     return NVAPI_INVALID_ARGUMENT;
 
@@ -564,6 +653,7 @@ NvAPI_GPU_GetBusId(NvPhysicalGpuHandle hPhysicalGpu, NvU32 *pBusId) {
 
 NVAPI_INTERFACE
 NvAPI_GPU_GetBusType(NvPhysicalGpuHandle hPhysicalGpu, NV_GPU_BUS_TYPE *pBusType) {
+  hPhysicalGpu = madeira_nv_null_gpu(hPhysicalGpu, "GPU_GetBusType");
   if (!hPhysicalGpu || !pBusType)
     return NVAPI_INVALID_ARGUMENT;
 
@@ -572,6 +662,7 @@ NvAPI_GPU_GetBusType(NvPhysicalGpuHandle hPhysicalGpu, NV_GPU_BUS_TYPE *pBusType
 
 NVAPI_INTERFACE
 NvAPI_GPU_GetMemoryInfo(NvPhysicalGpuHandle hPhysicalGpu, NV_DISPLAY_DRIVER_MEMORY_INFO *pMemoryInfo) {
+  hPhysicalGpu = madeira_nv_null_gpu(hPhysicalGpu, "GPU_GetMemoryInfo");
   if (!hPhysicalGpu || !pMemoryInfo)
     return NVAPI_INVALID_ARGUMENT;
 
@@ -580,6 +671,7 @@ NvAPI_GPU_GetMemoryInfo(NvPhysicalGpuHandle hPhysicalGpu, NV_DISPLAY_DRIVER_MEMO
 
 NVAPI_INTERFACE
 NvAPI_GPU_GetMemoryInfoEx(NvPhysicalGpuHandle hPhysicalGpu, NV_GPU_MEMORY_INFO_EX *pMemoryInfo) {
+  hPhysicalGpu = madeira_nv_null_gpu(hPhysicalGpu, "GPU_GetMemoryInfoEx");
   if (!hPhysicalGpu || !pMemoryInfo)
     return NVAPI_INVALID_ARGUMENT;
 
@@ -593,7 +685,7 @@ NvAPI_GPU_GetFullName(NvPhysicalGpuHandle hPhysicalGpu, NvAPI_ShortString szName
   if (!szName)
     return NVAPI_INVALID_ARGUMENT;
 
-  memcpy(szName, adapter_str.c_str(), adapter_str.size());
+  CopyShortString(szName, adapter_str);
 
   return NVAPI_OK;
 }
@@ -690,10 +782,40 @@ NvAPI_D3D_SetVerticalSyncMode(IUnknown *pDev, NVAPI_VSYNC_MODE vsyncMode) {
 
 NVAPI_INTERFACE
 NvAPI_GPU_GetPstates20(NvPhysicalGpuHandle hPhysicalGpu, NV_GPU_PERF_PSTATES20_INFO *pPstatesInfo) {
+  bool nullHandle = !hPhysicalGpu;
+  hPhysicalGpu = madeira_nv_null_gpu(hPhysicalGpu, "GPU_GetPstates20");
   if (!hPhysicalGpu || !pPstatesInfo)
     return NVAPI_INVALID_ARGUMENT;
 
-  return NVAPI_NO_IMPLEMENTATION;
+  /* A call with a handle is answered as before (no performance states). */
+  if (!nullHandle)
+    return NVAPI_NO_IMPLEMENTATION;
+
+  /* madeira-bcd (2026-11-07, The Last of Us Part I, build 637): the game's ndgi::Adapter::InitPerfInfo asks with a
+   * null handle and asserts unless this succeeds: one P0 state with the boost and memory clocks GetAllClockFrequencies
+   * reports above (GeForce RTX 4090: 2520 MHz, 10501 MHz), no editable values, no voltages. */
+  NvU32 version = pPstatesInfo->version;
+  size_t size;
+  if (version == NV_GPU_PERF_PSTATES20_INFO_VER1)
+    size = sizeof(NV_GPU_PERF_PSTATES20_INFO_V1);
+  else if (version == NV_GPU_PERF_PSTATES20_INFO_VER2 || version == NV_GPU_PERF_PSTATES20_INFO_VER3)
+    size = sizeof(NV_GPU_PERF_PSTATES20_INFO_V2);
+  else
+    return NVAPI_INCOMPATIBLE_STRUCT_VERSION;
+  memset(pPstatesInfo, 0, size);
+  pPstatesInfo->version = version;
+  pPstatesInfo->numPstates = 1;
+  pPstatesInfo->numClocks = 2;
+  pPstatesInfo->numBaseVoltages = 0;
+  auto &p0 = pPstatesInfo->pstates[0];
+  p0.pstateId = NVAPI_GPU_PERF_PSTATE_P0;
+  p0.clocks[0].domainId = NVAPI_GPU_PUBLIC_CLOCK_GRAPHICS;
+  p0.clocks[0].typeId = NVAPI_GPU_PERF_PSTATE20_CLOCK_TYPE_SINGLE;
+  p0.clocks[0].data.single.freq_kHz = 2520000;
+  p0.clocks[1].domainId = NVAPI_GPU_PUBLIC_CLOCK_MEMORY;
+  p0.clocks[1].typeId = NVAPI_GPU_PERF_PSTATE20_CLOCK_TYPE_SINGLE;
+  p0.clocks[1].data.single.freq_kHz = 10501000;
+  return NVAPI_OK;
 }
 
 NVAPI_INTERFACE
@@ -795,10 +917,352 @@ NvAPI_GPU_GetLogicalGpuInfo(NvLogicalGpuHandle hLogicalGpu, NV_LOGICAL_GPU_DATA 
   return NVAPI_OK;
 }
 
+/*
+ * Physical and logical GPU handles are both the Metal device's registry ID
+ */
+static WMT::Device
+FindDevice(uint64_t registry_id) {
+  auto devices = WMT::CopyAllDevices();
+  for (unsigned i = 0; i < devices.count(); i++) {
+    if (registry_id == devices.object(i).registryID())
+      return devices.object(i);
+  }
+  return {};
+}
+
+NVAPI_INTERFACE
+NvAPI_GetLogicalGPUFromPhysicalGPU(NvPhysicalGpuHandle hPhysicalGPU, NvLogicalGpuHandle *pLogicalGPU) {
+  if (!pLogicalGPU)
+    return NVAPI_INVALID_ARGUMENT;
+  if (!FindDevice(uint64_t(hPhysicalGPU)))
+    return NVAPI_EXPECTED_PHYSICAL_GPU_HANDLE;
+
+  *pLogicalGPU = (NvLogicalGpuHandle)hPhysicalGPU;
+  return NVAPI_OK;
+}
+
+NVAPI_INTERFACE
+NvAPI_GetPhysicalGPUsFromLogicalGPU(
+    NvLogicalGpuHandle hLogicalGPU, NvPhysicalGpuHandle hPhysicalGPU[NVAPI_MAX_PHYSICAL_GPUS], NvU32 *pGpuCount
+) {
+  if (!hPhysicalGPU || !pGpuCount)
+    return NVAPI_INVALID_ARGUMENT;
+  if (!FindDevice(uint64_t(hLogicalGPU)))
+    return NVAPI_EXPECTED_LOGICAL_GPU_HANDLE;
+
+  hPhysicalGPU[0] = (NvPhysicalGpuHandle)hLogicalGPU;
+  *pGpuCount = 1;
+  return NVAPI_OK;
+}
+
+/*
+ * Display handles are HMONITORs, as NvAPI_EnumNvidiaDisplayHandle returns them
+ */
+NVAPI_INTERFACE
+NvAPI_GetAssociatedNvidiaDisplayHandle(const char *szDisplayName, NvDisplayHandle *pNvDispHandle) {
+  if (!szDisplayName || !pNvDispHandle)
+    return NVAPI_INVALID_ARGUMENT;
+
+  for (unsigned i = 0;; i++) {
+    HMONITOR monitor = wsi::enumMonitors(i);
+    if (!monitor)
+      break;
+    MONITORINFOEXA info = {};
+    info.cbSize = sizeof(info);
+    if (GetMonitorInfoA(monitor, &info) && !_stricmp(info.szDevice, szDisplayName)) {
+      *pNvDispHandle = (NvDisplayHandle)monitor;
+      return NVAPI_OK;
+    }
+  }
+
+  /*
+   * A name the monitor list does not know (e.g. the adapter's GDI name from
+   * DXGI) is the primary display
+   */
+  HMONITOR primary = wsi::enumMonitors(0);
+  if (!primary)
+    return NVAPI_NVIDIA_DEVICE_NOT_FOUND;
+  *pNvDispHandle = (NvDisplayHandle)primary;
+  return NVAPI_OK;
+}
+
+NVAPI_INTERFACE
+NvAPI_GetAssociatedDisplayOutputId(NvDisplayHandle hNvDisplay, NvU32 *pOutputId) {
+  if (!hNvDisplay || !pOutputId)
+    return NVAPI_INVALID_ARGUMENT;
+
+  for (unsigned i = 0; i < 32; i++) {
+    HMONITOR monitor = wsi::enumMonitors(i);
+    if (!monitor)
+      break;
+    if ((NvDisplayHandle)monitor == hNvDisplay) {
+      *pOutputId = 1u << i;
+      return NVAPI_OK;
+    }
+  }
+  return NVAPI_EXPECTED_DISPLAY_HANDLE;
+}
+
+/* madeira-bcd (2026-11-07, The Last of Us Part I, build 639): DXGI reports the adapter as 10DE:<customDeviceId> (2544, the
+ * GeForce RTX 3060 the NVIDIA switch sets, as win32u registers it) while GetPCIIdentifiers said device id 0. The game reads
+ * the PCI ids right before it gives up on the adapter ("a GPU supporting D3D_FEATURE_LEVEL_12_0 ... is required").
+ * MADEIRA_NVAPI_DEVICE_ID (hexadecimal, e.g. 2544) puts that device id in the high word; unset keeps device id 0. */
+static NvU32
+madeira_nv_pci_device_id() {
+  static const NvU32 id = []() -> NvU32 {
+    const char *v = std::getenv("MADEIRA_NVAPI_DEVICE_ID");   /* hex PCI device id NVAPI's GetPCIIdentifiers reports (e.g. 2544, the RTX 3060 DXGI reports with the NVIDIA switch); unset: device id 0 as before */
+    if (!v || !*v)
+      return 0;
+    char *end = nullptr;
+    unsigned long x = strtoul(v, &end, 16);
+    if (!end || *end || x == 0 || x > 0xffff) {
+      Logger::info(str::format("[nvapi] MADEIRA_NVAPI_DEVICE_ID=", v, " is not a 16-bit hexadecimal id: device id 0 kept"));
+      return 0;
+    }
+    Logger::info(str::format("[nvapi] PCI device id ", v, " reported (MADEIRA_NVAPI_DEVICE_ID)"));
+    return (NvU32)x;
+  }();
+  return id;
+}
+
+NVAPI_INTERFACE
+NvAPI_GPU_GetPCIIdentifiers(
+    NvPhysicalGpuHandle hPhysicalGpu, NvU32 *pDeviceId, NvU32 *pSubSystemId, NvU32 *pRevisionId, NvU32 *pExtDeviceId
+) {
+  if (!pDeviceId || !pSubSystemId || !pRevisionId || !pExtDeviceId)
+    return NVAPI_INVALID_ARGUMENT;
+  hPhysicalGpu = madeira_nv_null_gpu(hPhysicalGpu, "GPU_GetPCIIdentifiers");
+  if (!FindDevice(uint64_t(hPhysicalGpu)))
+    return NVAPI_EXPECTED_PHYSICAL_GPU_HANDLE;
+
+  // vendor 0x10DE in the low word, the device id in the high word (0 unless MADEIRA_NVAPI_DEVICE_ID names one)
+  *pDeviceId = 0x10DE | (madeira_nv_pci_device_id() << 16);
+  *pSubSystemId = 0;
+  *pRevisionId = 0;
+  *pExtDeviceId = 0;
+  return NVAPI_OK;
+}
+
+NVAPI_INTERFACE
+NvAPI_GPU_GetThermalSettings(
+    NvPhysicalGpuHandle hPhysicalGpu, NvU32 sensorIndex, NV_GPU_THERMAL_SETTINGS *pThermalSettings
+) {
+  if (!pThermalSettings)
+    return NVAPI_INVALID_ARGUMENT;
+  if (!FindDevice(uint64_t(hPhysicalGpu)))
+    return NVAPI_EXPECTED_PHYSICAL_GPU_HANDLE;
+  if (pThermalSettings->version != NV_GPU_THERMAL_SETTINGS_VER_1 &&
+      pThermalSettings->version != NV_GPU_THERMAL_SETTINGS_VER_2)
+    return NVAPI_INCOMPATIBLE_STRUCT_VERSION;
+  if (sensorIndex != NVAPI_THERMAL_TARGET_ALL && sensorIndex != 0)
+    return NVAPI_INVALID_ARGUMENT;
+
+  /*
+   * Metal reports no temperature; one GPU sensor at a steady reading
+   */
+  NvU32 version = pThermalSettings->version;
+  memset(pThermalSettings, 0, sizeof(*pThermalSettings));
+  pThermalSettings->version = version;
+  pThermalSettings->count = 1;
+  pThermalSettings->sensor[0].controller = NVAPI_THERMAL_CONTROLLER_GPU_INTERNAL;
+  pThermalSettings->sensor[0].defaultMinTemp = 0;
+  pThermalSettings->sensor[0].defaultMaxTemp = 95;
+  pThermalSettings->sensor[0].currentTemp = 50;
+  pThermalSettings->sensor[0].target = NVAPI_THERMAL_TARGET_GPU;
+  return NVAPI_OK;
+}
+
+/*
+ * Unified memory: both sizes are the Metal device's recommended working set
+ * (in KB), the number DXGI reports as DedicatedVideoMemory
+ */
+NVAPI_INTERFACE
+NvAPI_GPU_GetPhysicalFrameBufferSize(NvPhysicalGpuHandle hPhysicalGpu, NvU32 *pSize) {
+  hPhysicalGpu = madeira_nv_null_gpu(hPhysicalGpu, "GPU_GetPhysicalFrameBufferSize");
+  if (!hPhysicalGpu || !pSize)
+    return NVAPI_INVALID_ARGUMENT;
+
+  auto device = FindDevice(uint64_t(hPhysicalGpu));
+  if (!device)
+    return NVAPI_EXPECTED_PHYSICAL_GPU_HANDLE;
+
+  *pSize = NvU32(device.recommendedMaxWorkingSetSize() / 1024);
+  return NVAPI_OK;
+}
+
+NVAPI_INTERFACE
+NvAPI_GPU_GetVirtualFrameBufferSize(NvPhysicalGpuHandle hPhysicalGpu, NvU32 *pSize) {
+  return dxmt::NvAPI_GPU_GetPhysicalFrameBufferSize(hPhysicalGpu, pSize);
+}
+
+
+/* madeira-bcd: NVAPI trace (tools/patch-nvapi-trace.py). */
+static const char *madeira_nv_name(NvU32 id) {
+  for (auto &iface : nvapi_interface_table)
+    if (iface.id == id)
+      return iface.func;
+  return "?";
+}
+
+/* The first calls of an entry point, and its later failures, are logged. */
+static bool madeira_nv_should_log(std::atomic<unsigned> &calls, NvAPI_Status s) {
+  unsigned k = calls.fetch_add(1, std::memory_order_relaxed);
+  return k < 6 || (s != NVAPI_OK && k < 40);
+}
+
+template <auto Fn, NvU32 Id> struct madeira_nv_trace;
+template <typename... A, NvAPI_Status (*Fn)(A...), NvU32 Id>
+struct madeira_nv_trace<Fn, Id> {
+  static NvAPI_Status __cdecl call(A... a) {
+    static std::atomic<unsigned> calls{0};
+    NvAPI_Status s = Fn(a...);
+    if (madeira_nv_should_log(calls, s))
+      Logger::info(str::format("[nvapi] ", madeira_nv_name(Id), " -> ", int(s)));
+    return s;
+  }
+};
+
+static std::string madeira_nv_str(const char *s, size_t cap) {
+  if (!s)
+    return "(null)";
+  size_t n = 0;
+  while (n < cap && s[n])
+    n++;
+  return std::string(s, n) + (n == cap ? "[no NUL]" : "");
+}
+
+/* The adapter name EnumDisplayDevices gives the primary display. */
+static bool madeira_nv_is_primary_adapter_name(const char *name) {
+  DISPLAY_DEVICEA dd = {};
+  dd.cb = sizeof(dd);
+  for (DWORD i = 0; name && EnumDisplayDevicesA(nullptr, i, &dd, 0); i++) {
+    if ((dd.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE) && !_stricmp(dd.DeviceName, name))
+      return true;
+    dd = {};
+    dd.cb = sizeof(dd);
+  }
+  return false;
+}
+
+static NvAPI_Status __cdecl madeira_nv_DISP_GetDisplayIdByDisplayName(const char *displayName, NvU32 *displayId) {
+  static std::atomic<unsigned> calls{0};
+  NvAPI_Status s = dxmt::NvAPI_DISP_GetDisplayIdByDisplayName(displayName, displayId);
+  bool fallback = false;
+  /* One display on this port: its adapter's name is that display, whatever
+   * GetMonitorInfo calls the monitor. */
+  if (s == NVAPI_NVIDIA_DEVICE_NOT_FOUND && displayId && madeira_nv_is_primary_adapter_name(displayName)) {
+    *displayId = WMTGetPrimaryDisplayId();
+    s = NVAPI_OK;
+    fallback = true;
+  }
+  if (madeira_nv_should_log(calls, s))
+    Logger::info(str::format("[nvapi] NvAPI_DISP_GetDisplayIdByDisplayName(\"", madeira_nv_str(displayName, 64),
+                             "\") -> ", int(s), s == NVAPI_OK && displayId ? str::format(" id=0x", std::hex, *displayId) : "",
+                             fallback ? " (primary adapter name; GetMonitorInfo did not match)" : ""));
+  return s;
+}
+
+static NvAPI_Status __cdecl madeira_nv_GetAssociatedNvidiaDisplayHandle(const char *szDisplayName, NvDisplayHandle *pNvDispHandle) {
+  static std::atomic<unsigned> calls{0};
+  NvAPI_Status s = dxmt::NvAPI_GetAssociatedNvidiaDisplayHandle(szDisplayName, pNvDispHandle);
+  if (madeira_nv_should_log(calls, s))
+    Logger::info(str::format("[nvapi] NvAPI_GetAssociatedNvidiaDisplayHandle(\"", madeira_nv_str(szDisplayName, 64),
+                             "\") -> ", int(s), s == NVAPI_OK && pNvDispHandle ? str::format(" handle=", (void *)*pNvDispHandle) : ""));
+  return s;
+}
+
+static NvAPI_Status __cdecl madeira_nv_SYS_GetDriverAndBranchVersion(NvU32 *pDriverVersion, NvAPI_ShortString szBuildBranchString) {
+  static std::atomic<unsigned> calls{0};
+  NvAPI_Status s = dxmt::NvAPI_SYS_GetDriverAndBranchVersion(pDriverVersion, szBuildBranchString);
+  if (madeira_nv_should_log(calls, s))
+    Logger::info(str::format("[nvapi] NvAPI_SYS_GetDriverAndBranchVersion -> ", int(s),
+                             s == NVAPI_OK ? str::format(" version=", *pDriverVersion, " branch=\"",
+                                                         madeira_nv_str(szBuildBranchString, NVAPI_SHORT_STRING_MAX), "\"") : ""));
+  return s;
+}
+
+static NvAPI_Status __cdecl madeira_nv_GetDisplayDriverVersion(NvDisplayHandle hNvDisplay, NV_DISPLAY_DRIVER_VERSION *pVersion) {
+  static std::atomic<unsigned> calls{0};
+  NvAPI_Status s = dxmt::NvAPI_GetDisplayDriverVersion(hNvDisplay, pVersion);
+  if (madeira_nv_should_log(calls, s))
+    Logger::info(str::format("[nvapi] NvAPI_GetDisplayDriverVersion(", (void *)hNvDisplay, ") -> ", int(s),
+                             s == NVAPI_OK ? str::format(" version=", pVersion->drvVersion, " branch=\"",
+                                                         madeira_nv_str(pVersion->szBuildBranchString, NVAPI_SHORT_STRING_MAX),
+                                                         "\" adapter=\"", madeira_nv_str(pVersion->szAdapterString, NVAPI_SHORT_STRING_MAX), "\"")
+                                           : pVersion ? str::format(" (struct version 0x", std::hex, pVersion->version, ")") : ""));
+  return s;
+}
+
+static NvAPI_Status __cdecl madeira_nv_EnumPhysicalGPUs(NvPhysicalGpuHandle nvGPUHandle[NVAPI_MAX_PHYSICAL_GPUS], NvU32 *pGpuCount) {
+  static std::atomic<unsigned> calls{0};
+  NvAPI_Status s = dxmt::NvAPI_EnumPhysicalGPUs(nvGPUHandle, pGpuCount);
+  if (madeira_nv_should_log(calls, s))
+    Logger::info(str::format("[nvapi] NvAPI_EnumPhysicalGPUs -> ", int(s),
+                             s == NVAPI_OK ? str::format(" count=", *pGpuCount, " first=", (void *)nvGPUHandle[0]) : ""));
+  return s;
+}
+
+static NvAPI_Status __cdecl madeira_nv_GPU_GetConnectedDisplayIds(NvPhysicalGpuHandle hPhysicalGpu, NV_GPU_DISPLAYIDS *pDisplayIds,
+                                                                  NvU32 *pDisplayIdCount, NvU32 flags) {
+  static std::atomic<unsigned> calls{0};
+  NvAPI_Status s = dxmt::NvAPI_GPU_GetConnectedDisplayIds(hPhysicalGpu, pDisplayIds, pDisplayIdCount, flags);
+  if (madeira_nv_should_log(calls, s))
+    Logger::info(str::format("[nvapi] NvAPI_GPU_GetConnectedDisplayIds(", (void *)hPhysicalGpu, ", flags=0x", std::hex, flags,
+                             ") -> ", std::dec, int(s), pDisplayIdCount ? str::format(" count=", *pDisplayIdCount) : "",
+                             s == NVAPI_OK && pDisplayIds && pDisplayIdCount && *pDisplayIdCount
+                                 ? str::format(" first=0x", std::hex, pDisplayIds[0].displayId) : ""));
+  return s;
+}
+
+static NvAPI_Status __cdecl madeira_nv_DISP_GetGDIPrimaryDisplayId(NvU32 *displayId) {
+  static std::atomic<unsigned> calls{0};
+  NvAPI_Status s = dxmt::NvAPI_DISP_GetGDIPrimaryDisplayId(displayId);
+  if (madeira_nv_should_log(calls, s))
+    Logger::info(str::format("[nvapi] NvAPI_DISP_GetGDIPrimaryDisplayId -> ", int(s),
+                             s == NVAPI_OK ? str::format(" id=0x", std::hex, *displayId) : ""));
+  return s;
+}
+
+static NvAPI_Status __cdecl madeira_nv_GPU_GetAdapterIdFromPhysicalGpu(NvPhysicalGpuHandle hPhysicalGpu, void *pOSAdapterId) {
+  static std::atomic<unsigned> calls{0};
+  NvAPI_Status s = dxmt::NvAPI_GPU_GetAdapterIdFromPhysicalGpu(hPhysicalGpu, pOSAdapterId);
+  if (madeira_nv_should_log(calls, s)) {
+    LUID l = s == NVAPI_OK ? *reinterpret_cast<LUID *>(pOSAdapterId) : LUID{};
+    Logger::info(str::format("[nvapi] NvAPI_GPU_GetAdapterIdFromPhysicalGpu(", (void *)hPhysicalGpu, ") -> ", int(s),
+                             " luid=", std::hex, l.HighPart, ":", l.LowPart));
+  }
+  return s;
+}
+
+static NvAPI_Status __cdecl madeira_nv_GPU_GetFullName(NvPhysicalGpuHandle hPhysicalGpu, NvAPI_ShortString szName) {
+  static std::atomic<unsigned> calls{0};
+  NvAPI_Status s = dxmt::NvAPI_GPU_GetFullName(hPhysicalGpu, szName);
+  if (madeira_nv_should_log(calls, s))
+    Logger::info(str::format("[nvapi] NvAPI_GPU_GetFullName -> ", int(s),
+                             s == NVAPI_OK ? str::format(" \"", madeira_nv_str(szName, NVAPI_SHORT_STRING_MAX), "\"") : ""));
+  return s;
+}
+
 extern "C" __cdecl void *nvapi_QueryInterface(NvU32 id) {
+  {
+    static NvU32 seen[256];
+    static unsigned nseen;
+    bool known = false;
+    for (unsigned i = 0; i < nseen; i++)
+      if (seen[i] == id) { known = true; break; }
+    if (!known && nseen < 256) {
+      seen[nseen++] = id;
+      const char *name = "?";
+      for (auto &iface : nvapi_interface_table)
+        if (iface.id == id) { name = iface.func; break; }
+      char line[160];  /* madeira-bcd: NVAPI trace: the Logger reaches the session log */
+      snprintf(line, sizeof(line), "[nvapi] query 0x%08x %s", (unsigned)id, name);
+      Logger::info(line);
+    }
+  }
   switch (id) {
   case 0x0150e828:
-    return (void *)&NvAPI_Initialize;
+    return (void *)&madeira_nv_trace<&dxmt::NvAPI_Initialize, 0x0150e828u>::call;
   case 0x33c7358c:
   case 0x593e8644:
   case 0xad298d3f:
@@ -810,13 +1274,13 @@ extern "C" __cdecl void *nvapi_QueryInterface(NvU32 id) {
     // unknown functions
     return nullptr;
   case 0x2926aaad:
-    return (void *)&NvAPI_SYS_GetDriverAndBranchVersion;
+    return (void *)&madeira_nv_SYS_GetDriverAndBranchVersion;
   case 0xf951a4d1:
-    return (void *)&NvAPI_GetDisplayDriverVersion;
+    return (void *)&madeira_nv_GetDisplayDriverVersion;
   case 0x01053fa5:
     return (void *)&NvAPI_GetInterfaceVersionString;
   case 0x4b708b54:
-    return (void *)&NvAPI_D3D_GetCurrentSLIState;
+    return (void *)&madeira_nv_trace<&dxmt::NvAPI_D3D_GetCurrentSLIState, 0x4b708b54u>::call;
   case 0xd22bdd7e:
     return (void *)&NvAPI_Unload;
   case 0x6c2d048c:
@@ -832,47 +1296,47 @@ extern "C" __cdecl void *nvapi_QueryInterface(NvU32 id) {
   case 0x8e90bb9f:
     return (void *)&NvAPI_D3D11_SetNvShaderExtnSlot;
   case 0xae457190:
-    return (void *)&NvAPI_DISP_GetDisplayIdByDisplayName;
+    return (void *)&madeira_nv_DISP_GetDisplayIdByDisplayName;
   case 0xfceac864:
     return (void *)&NvAPI_D3D_GetObjectHandleForResource;
   case 0x6c0ed98c:
     return (void *)&NvAPI_D3D_SetResourceHint;
   case 0xe5ac921f:
-    return (void *)&NvAPI_EnumPhysicalGPUs;
+    return (void *)&madeira_nv_EnumPhysicalGPUs;
   case 0x48b3ea59:
-    return (void *)&NvAPI_EnumLogicalGPUs;
+    return (void *)&madeira_nv_trace<&dxmt::NvAPI_EnumLogicalGPUs, 0x48b3ea59u>::call;
   case 0x34ef9506:
-    return (void *)&NvAPI_GetPhysicalGPUsFromDisplay;
+    return (void *)&madeira_nv_trace<&dxmt::NvAPI_GetPhysicalGPUsFromDisplay, 0x34ef9506u>::call;
   case 0x351da224:
     return (void *)&NvAPI_Disp_HdrColorControl;
   case 0x84f2a8df:
-    return (void *)&NvAPI_Disp_GetHdrCapabilities;
+    return (void *)&madeira_nv_trace<&dxmt::NvAPI_Disp_GetHdrCapabilities, 0x84f2a8dfu>::call;
   case 0x3b05c7e1:
-    return (void *)&NvAPI_DISP_GetMonitorCapabilities;
+    return (void *)&madeira_nv_trace<&dxmt::NvAPI_DISP_GetMonitorCapabilities, 0x3b05c7e1u>::call;
   case 0x9abdd40d:
-    return (void *)&NvAPI_EnumNvidiaDisplayHandle;
+    return (void *)&madeira_nv_trace<&dxmt::NvAPI_EnumNvidiaDisplayHandle, 0x9abdd40du>::call;
   case 0x0078dba2:
-    return (void *)&NvAPI_GPU_GetConnectedDisplayIds;
+    return (void *)&madeira_nv_GPU_GetConnectedDisplayIds;
   case 0x1e9d8a31:
-    return (void *)&NvAPI_DISP_GetGDIPrimaryDisplayId;
+    return (void *)&madeira_nv_DISP_GetGDIPrimaryDisplayId;
   case 0xd8265d24:
-    return (void *)&NvAPI_GPU_GetArchInfo;
+    return (void *)&madeira_nv_trace<&dxmt::NvAPI_GPU_GetArchInfo, 0xd8265d24u>::call;
   case 0xdcb616c3:
-    return (void *)&NvAPI_GPU_GetAllClockFrequencies;
+    return (void *)&madeira_nv_trace<&dxmt::NvAPI_GPU_GetAllClockFrequencies, 0xdcb616c3u>::call;
   case 0xc7026a87:
-    return (void *)&NvAPI_GPU_GetGpuCoreCount;
+    return (void *)&madeira_nv_trace<&dxmt::NvAPI_GPU_GetGpuCoreCount, 0xc7026a87u>::call;
   case 0x1be0b8e5:
-    return (void *)&NvAPI_GPU_GetBusId;
+    return (void *)&madeira_nv_trace<&dxmt::NvAPI_GPU_GetBusId, 0x1be0b8e5u>::call;
   case 0x1bb18724:
-    return (void *)&NvAPI_GPU_GetBusType;
+    return (void *)&madeira_nv_trace<&dxmt::NvAPI_GPU_GetBusType, 0x1bb18724u>::call;
   case 0x07f9b368:
-    return (void *)&NvAPI_GPU_GetMemoryInfo;
+    return (void *)&madeira_nv_trace<&dxmt::NvAPI_GPU_GetMemoryInfo, 0x07f9b368u>::call;
   case 0xc0599498:
-    return (void *)&NvAPI_GPU_GetMemoryInfoEx;
+    return (void *)&madeira_nv_trace<&dxmt::NvAPI_GPU_GetMemoryInfoEx, 0xc0599498u>::call;
   case 0xceee8e9f:
-    return (void *)&NvAPI_GPU_GetFullName;
+    return (void *)&madeira_nv_GPU_GetFullName;
   case 0x6ff81213:
-    return (void *)&NvAPI_GPU_GetPstates20;
+    return (void *)&madeira_nv_trace<&dxmt::NvAPI_GPU_GetPstates20, 0x6ff81213u>::call;
   case 0xaef96ca1:
     return (void *)&NvAPI_D3D_GetSleepStatus;
   case 0xac1ca9e0:
@@ -896,9 +1360,25 @@ extern "C" __cdecl void *nvapi_QueryInterface(NvU32 id) {
   case 0x375dbd6b:
     return (void *)&NvAPI_DRS_LoadSettings;
   case 0x0ff07fde:
-    return (void *)&NvAPI_GPU_GetAdapterIdFromPhysicalGpu;
+    return (void *)&madeira_nv_GPU_GetAdapterIdFromPhysicalGpu;
   case 0x842b066e:
-    return (void *)&NvAPI_GPU_GetLogicalGpuInfo;
+    return (void *)&madeira_nv_trace<&dxmt::NvAPI_GPU_GetLogicalGpuInfo, 0x842b066eu>::call;
+  case 0xadd604d1:
+    return (void *)&madeira_nv_trace<&dxmt::NvAPI_GetLogicalGPUFromPhysicalGPU, 0xadd604d1u>::call;
+  case 0xaea3fa32:
+    return (void *)&madeira_nv_trace<&dxmt::NvAPI_GetPhysicalGPUsFromLogicalGPU, 0xaea3fa32u>::call;
+  case 0x35c29134:
+    return (void *)&madeira_nv_GetAssociatedNvidiaDisplayHandle;
+  case 0xd995937e:
+    return (void *)&madeira_nv_trace<&dxmt::NvAPI_GetAssociatedDisplayOutputId, 0xd995937eu>::call;
+  case 0x2ddfb66e:
+    return (void *)&madeira_nv_trace<&dxmt::NvAPI_GPU_GetPCIIdentifiers, 0x2ddfb66eu>::call;
+  case 0xe3640a56:
+    return (void *)&madeira_nv_trace<&dxmt::NvAPI_GPU_GetThermalSettings, 0xe3640a56u>::call;
+  case 0x46fbeb03:
+    return (void *)&madeira_nv_trace<&dxmt::NvAPI_GPU_GetPhysicalFrameBufferSize, 0x46fbeb03u>::call;
+  case 0x5a04b644:
+    return (void *)&madeira_nv_trace<&dxmt::NvAPI_GPU_GetVirtualFrameBufferSize, 0x5a04b644u>::call;
   default:
     break;
   }

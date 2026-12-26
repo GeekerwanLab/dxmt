@@ -5,6 +5,7 @@
 
 #include "dxmt_command.h"
 
+#include <cfloat>
 #define CREATE_PIPELINE(name)                                                                                          \
   auto name##_function = library.newFunction(#name);           \
   name##_pipeline = device.newComputePipelineState(name##_function, error);
@@ -184,13 +185,13 @@ ClearRenderTargetContext::begin(Rc<Texture> texture, TextureViewKey view) {
 
   if (dsv_flag) {
     auto &depth = pass_info.depth;
-    depth.attachment = ctx_.access<PipelineStage::Pixel>(texture, view, ResourceAccess::Write);
+    depth.attachment = ctx_.access(texture, view, DXMT_ENCODER_RESOURCE_ACESS_WRITE);
     depth.depth_plane = 0;
     depth.load_action = WMTLoadActionLoad;
     depth.store_action = WMTStoreActionStore;
   } else {
     auto &color = pass_info.colors[0];
-    color.attachment = ctx_.access<PipelineStage::Pixel>(texture, view, ResourceAccess::Write);
+    color.attachment = ctx_.access(texture, view, DXMT_ENCODER_RESOURCE_ACESS_WRITE);
     color.depth_plane = 0;
     color.load_action = WMTLoadActionLoad;
     color.store_action = WMTStoreActionStore;
@@ -345,19 +346,18 @@ DepthStencilBlitContext::copyFromBuffer(
   auto height = depth_stencil->height(view);
   auto &pass_info = *ctx_.startRenderPass(0b11, 0, 0, 0);
   auto &depth = pass_info.depth;
-  depth.attachment = ctx_.access<PipelineStage::Pixel>(depth_stencil, view, ResourceAccess::Write);
+  depth.attachment = ctx_.access(depth_stencil, view, DXMT_ENCODER_RESOURCE_ACESS_WRITE);
   depth.depth_plane = 0;
   depth.load_action = WMTLoadActionLoad;
   depth.store_action = WMTStoreActionStore;
 
   auto &stencil = pass_info.stencil;
-  stencil.attachment = ctx_.access<PipelineStage::Pixel>(depth_stencil, view, ResourceAccess::Write);
+  stencil.attachment = ctx_.access(depth_stencil, view, DXMT_ENCODER_RESOURCE_ACESS_WRITE);
   stencil.depth_plane = 0;
   stencil.load_action = WMTLoadActionLoad;
   stencil.store_action = WMTStoreActionStore;
 
-  auto [src_, src_sub_offset] =
-      ctx_.access<PipelineStage::Pixel>(src, src_offset, src_length, ResourceAccess::Read);
+  auto [src_, src_sub_offset] = ctx_.access(src, src_offset, src_length, DXMT_ENCODER_RESOURCE_ACESS_READ);
 
   pass_info.render_target_width = width;
   pass_info.render_target_height = height;
@@ -434,9 +434,9 @@ DepthStencilBlitContext::copyFromTexture(
   auto stencil_view = depth_stencil->createView(view_desc);
 
   ctx_.startComputePass(0);
-  auto tex_depth = ctx_.access(depth_stencil, depth_view, ResourceAccess::Read).texture;
-  auto tex_stencil = ctx_.access(depth_stencil, stencil_view, ResourceAccess::Read).texture;
-  auto [dst_, dst_sub_offset] = ctx_.access(dst, dst_offset, dst_length, ResourceAccess::Write);
+  auto tex_depth = ctx_.access(depth_stencil, depth_view, DXMT_ENCODER_RESOURCE_ACESS_READ).texture;
+  auto tex_stencil = ctx_.access(depth_stencil, stencil_view, DXMT_ENCODER_RESOURCE_ACESS_READ).texture;
+  auto [dst_, dst_sub_offset] = ctx_.access(dst, dst_offset, dst_length, DXMT_ENCODER_RESOURCE_ACESS_WRITE);
 
   auto &setpso = ctx_.encodeComputeCommand<wmtcmd_compute_setpso>();
   setpso.type = WMTComputeCommandSetPSO;
@@ -584,21 +584,21 @@ ClearResourceKernelContext::clear(uint32_t offset_x, uint32_t offset_y, uint32_t
   meta_temp_.size[1] = height;
 
   if (clearing_texture_) {
-    auto &dst_ = ctx_.access(clearing_texture_, clearing_view_, ResourceAccess::Write);
+    auto &dst_ = ctx_.access(clearing_texture_, clearing_view_, DXMT_ENCODER_RESOURCE_ACESS_WRITE);
     auto &settex = ctx_.encodeComputeCommand<wmtcmd_compute_settexture>();
     settex.type = WMTComputeCommandSetTexture;
     settex.texture = dst_.texture;
     settex.index = 0;
   } else if (clearing_buffer_) {
     if (clearing_view_) {
-      auto [dst_, dst_sub_offset] = ctx_.access(clearing_buffer_, clearing_view_, ResourceAccess::Write);
+      auto [dst_, dst_sub_offset] = ctx_.access(clearing_buffer_, clearing_view_, DXMT_ENCODER_RESOURCE_ACESS_WRITE);
       auto &settexbuf = ctx_.encodeComputeCommand<wmtcmd_compute_settexture>();
       settexbuf.type = WMTComputeCommandSetTexture;
       settexbuf.texture = dst_.texture;
       settexbuf.index = 0;
       meta_temp_.offset[0] += dst_sub_offset;
     } else {
-      auto [dst_, dst_sub_offset] = ctx_.access(clearing_buffer_, offset_x, width, ResourceAccess::Write);
+      auto [dst_, dst_sub_offset] = ctx_.access(clearing_buffer_, offset_x, width, DXMT_ENCODER_RESOURCE_ACESS_WRITE);
       auto &setbuf = ctx_.encodeComputeCommand<wmtcmd_compute_setbuffer>();
       setbuf.type = WMTComputeCommandSetBuffer;
       setbuf.buffer = dst_->buffer();
@@ -659,8 +659,8 @@ MTLFXMVScaleContext::dispatch(
     TextureViewKey view_downscaled, float mv_scale_x, float mv_scale_y
 ) {
   ctx_.startComputePass(0);
-  auto tex_dilated = ctx_.access(dilated, view_dilated, ResourceAccess::Read).texture;
-  auto tex_downscaled = ctx_.access(downscaled, view_downscaled, ResourceAccess::Write).texture;
+  auto tex_dilated = ctx_.access(dilated, view_dilated, DXMT_ENCODER_RESOURCE_ACESS_READ).texture;
+  auto tex_downscaled = ctx_.access(downscaled, view_downscaled, DXMT_ENCODER_RESOURCE_ACESS_WRITE).texture;
 
   auto &setpso = ctx_.encodeComputeCommand<wmtcmd_compute_setpso>();
   setpso.type = WMTComputeCommandSetPSO;
@@ -695,53 +695,166 @@ MTLFXMVScaleContext::dispatch(
   ctx_.endPass();
 }
 
-TileBarrierContext::TileBarrierContext(WMT::Device device, InternalCommandLibrary &lib, ArgumentEncodingContext &ctx) :
+/* MADEIRA (WOW64_DESIGN.md section 7.11): imported from the upstream
+ * v0.4-d3d9 tag; see LICENSE-MADEIRA.md. */
+
+ResolveTextureContext::ResolveTextureContext(
+    WMT::Device device, InternalCommandLibrary &lib, ArgumentEncodingContext &ctx
+) :
     ctx_(ctx),
     device_(device) {
-  tile_function_ = lib.getLibrary().newFunction("tile_barrier");
-}
-
-void
-TileBarrierContext::dispatch() {
-  if (auto tile_pso = getPSO(ctx_.currentRenderEncoder()->tile_barrier_pso_key)) {
-    auto &cmd_pso = ctx_.encodeRenderCommand<wmtcmd_render_setpso>();
-    cmd_pso.type = WMTRenderCommandSetPSO;
-    cmd_pso.pso = tile_pso;
-
-    auto &cmd_dispatch = ctx_.encodeRenderCommand<wmtcmd_render_dispatch_threads_per_tile>();
-    cmd_dispatch.type = WMTRenderCommandDispatchThreadsPerTile;
-    cmd_dispatch.width = kBarrierTileSize;
-    cmd_dispatch.height = kBarrierTileSize;
-
-    if (auto pso_recover = ctx_.currentRenderEncoder()->last_pso) {
-      auto &cmd_recover = ctx_.encodeRenderCommand<wmtcmd_render_setpso>();
-      cmd_recover.type = WMTRenderCommandSetPSO;
-      cmd_recover.pso = pso_recover;
-    }
-  }
+  auto library = lib.getLibrary();
+  vs_resolve_ = library.newFunction("vs_resolve_msaa");
+  fs_resolve_average_ = library.newFunction("fs_resolve_msaa_average");
+  fs_resolve_depth_ = library.newFunction("fs_resolve_msaa_depth");
 }
 
 WMT::RenderPipelineState
-TileBarrierContext::getPSO(TileBarrierPSOKey &key) {
-  auto it = psos_.find(key);
-  if (it != psos_.end())
-    return it->second;
+ResolveTextureContext::getPSO(WMTPixelFormat format, ResolveTextureMode mode) {
+  PSOKey key = {format, mode};
+  auto cached = psos_.find(key);
+  if (cached != psos_.end())
+    return cached->second;
 
-  WMTTileRenderPipelineInfo info;
-  WMT::InitializeTileRenderPipelineInfo(info);
-  memcpy(&info.color_formats, key.color_formats, sizeof(key.color_formats));
-  info.raster_sample_count = key.raster_sample_count;
-  info.tile_function = tile_function_;
-
-  WMT::Reference<WMT::Error> err;
-  auto pso = device_.newRenderPipelineState(info, err);
-
-  if (!pso) {
-    ERR("Failed to create tile PSO: ", err.description().getUTF8String());
-    return {};
+  WMT::Function fs = {};
+  switch (mode) {
+  case ResolveTextureMode::Average:
+    fs = fs_resolve_average_;
+    break;
+  case ResolveTextureMode::DepthPoint:
+    fs = fs_resolve_depth_;
+    break;
   }
 
-  return psos_.emplace(key, std::move(pso)).first->second;
+  WMTRenderPipelineInfo info;
+  WMT::InitializeRenderPipelineInfo(info);
+  info.vertex_function = vs_resolve_;
+  info.fragment_function = fs;
+  // The depth resolve writes a depth attachment and carries no colour target; the
+  // colour modes are the reverse.
+  if (mode == ResolveTextureMode::DepthPoint)
+    info.depth_pixel_format = format;
+  else
+    info.colors[0].pixel_format = format;
+  info.rasterization_enabled = true;
+  info.input_primitive_topology = WMTPrimitiveTopologyClassTriangle;
+
+  WMT::Reference<WMT::Error> error;
+  auto pso = device_.newRenderPipelineState(info, error);
+  if (!pso) {
+    WARN("Failed to create ResolveTexture PSO of format ", format, ": ",
+         error ? error.description().getUTF8String() : "unknown error");
+  }
+  auto [entry, _] = psos_.emplace(key, std::move(pso));
+  return entry->second;
+}
+
+void
+ResolveTextureContext::resolve(
+    Rc<Texture> src, TextureViewKey src_view, Rc<Texture> dst, TextureViewKey dst_view,
+    ResolveTextureMode mode, std::optional<WMTScissorRect> src_rect,
+    WMTOrigin dst_origin, WMTSize resolve_size
+) {
+  auto pso = getPSO(dst->pixelFormat(dst_view), mode);
+  if (!pso)
+    return;
+  ctx_.resolveTexture(
+      std::move(src), src_view, std::move(dst), dst_view, pso,
+      src_rect, dst_origin, resolve_size);
+}
+
+void
+ResolveTextureContext::resolveDepth(
+    Rc<Texture> src, TextureViewKey src_view, Rc<Texture> dst, TextureViewKey dst_view,
+    std::optional<WMTScissorRect> src_rect, WMTOrigin dst_origin, WMTSize resolve_size
+) {
+  auto pso = getPSO(dst->pixelFormat(dst_view), ResolveTextureMode::DepthPoint);
+  if (!pso)
+    return;
+  ctx_.resolveDepthTexture(
+      std::move(src), src_view, std::move(dst), dst_view, pso,
+      src_rect, dst_origin, resolve_size);
+}
+
+StretchBlitContext::StretchBlitContext(
+    WMT::Device device, InternalCommandLibrary &lib, ArgumentEncodingContext &ctx
+) :
+    ctx_(ctx),
+    device_(device) {
+  auto library = lib.getLibrary();
+  vs_blit_ = library.newFunction("vs_blit_quad");
+  fs_blit_ = library.newFunction("fs_blit_quad");
+}
+
+WMT::RenderPipelineState
+StretchBlitContext::getPSO(WMTPixelFormat dst_format, uint32_t sample_count) {
+  uint64_t key = (uint64_t(dst_format) << 8) | (uint64_t(sample_count) & 0xffu);
+  auto cached = psos_.find(key);
+  if (cached != psos_.end())
+    return cached->second;
+
+  WMTRenderPipelineInfo info;
+  WMT::InitializeRenderPipelineInfo(info);
+  info.vertex_function = vs_blit_;
+  info.fragment_function = fs_blit_;
+  info.colors[0].pixel_format = dst_format;
+  // Matches the render pass raster count (single -> multisample broadcast);
+  // 1 for the common single-sample destination, unchanged.
+  info.raster_sample_count = sample_count;
+  info.rasterization_enabled = true;
+  info.input_primitive_topology = WMTPrimitiveTopologyClassTriangle;
+
+  WMT::Reference<WMT::Error> error;
+  auto pso = device_.newRenderPipelineState(info, error);
+  if (!pso) {
+    WARN("Failed to create StretchBlit PSO of format ", dst_format, " samples ", sample_count, ": ",
+         error ? error.description().getUTF8String() : "unknown error");
+  }
+  auto [entry, _] = psos_.emplace(key, std::move(pso));
+  return entry->second;
+}
+
+WMT::SamplerState
+StretchBlitContext::getSampler(Filter filter) {
+  auto &slot = (filter == Filter::Linear) ? sampler_linear_ : sampler_point_;
+  if (slot)
+    return slot;
+  WMTSamplerInfo info{};
+  info.min_filter = (filter == Filter::Linear)
+                        ? WMTSamplerMinMagFilterLinear
+                        : WMTSamplerMinMagFilterNearest;
+  info.mag_filter = info.min_filter;
+  info.mip_filter = WMTSamplerMipFilterNotMipmapped;
+  info.r_address_mode = WMTSamplerAddressModeClampToEdge;
+  info.s_address_mode = WMTSamplerAddressModeClampToEdge;
+  info.t_address_mode = WMTSamplerAddressModeClampToEdge;
+  info.border_color = WMTSamplerBorderColorTransparentBlack;
+  info.compare_function = WMTCompareFunctionNever;
+  info.lod_min_clamp = 0.0f;
+  info.lod_max_clamp = FLT_MAX;
+  info.max_anisotroy = 1;
+  info.normalized_coords = true;
+  info.lod_average = false;
+  info.support_argument_buffers = false;
+  slot = device_.newSamplerState(info);
+  return slot;
+}
+
+void
+StretchBlitContext::blit(
+    Rc<Texture> src, TextureViewKey src_view, Rc<Texture> dst, TextureViewKey dst_view,
+    Filter filter, WMTOrigin src_origin, WMTSize src_size,
+    WMTOrigin dst_origin, WMTSize dst_size
+) {
+  auto pso = getPSO(dst->pixelFormat(dst_view), dst->sampleCount());
+  if (!pso)
+    return;
+  auto sampler = getSampler(filter);
+  if (!sampler)
+    return;
+  ctx_.stretchBlit(
+      std::move(src), src_view, std::move(dst), dst_view, pso, sampler,
+      src_origin, src_size, dst_origin, dst_size);
 }
 
 } // namespace dxmt

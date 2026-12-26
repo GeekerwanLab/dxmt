@@ -26,7 +26,7 @@ airconv_lib_darwin = static_library('airconv', airconv_src,
   cpp_args            : [ airconv_args ],
   dependencies        : [ dxbc_parser_native_dep ],
   link_args           : llvm_ld_flags_darwin,
-  native              : dxmt_crossbuild
+  native              : not dxmt_native
 )
 
 airconv_dep_darwin = declare_dependency(
@@ -40,5 +40,5 @@ executable('airconv', airconv_src + airconv_cli_src,
   cpp_args            : [ airconv_args ],
   dependencies        : [ dxbc_parser_native_dep ],
   link_args           : [ llvm_ld_flags_darwin, llvm_deps ],
-  native              : dxmt_crossbuild
+  native              : not dxmt_native
 )

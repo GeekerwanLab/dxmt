@@ -1,5 +1,7 @@
 airconv_src = files([
  'airconv_context.cpp',
+ 'dxso_compile.cpp',
+ 'ffp_compile.cpp',
  'air_type.cpp',
  'air_signature.cpp',
  'air_operations.cpp',
@@ -14,7 +16,6 @@ airconv_src = files([
  'nt/air_builder.cpp',
  'nt/dxbc_converter_base.cpp',
  'transforms/lower_16bit_texread.cpp',
- 'transforms/simdgroup_implicit_membarrier.cpp',
 ])
 
 airconv_cli_src = files(['airconv_cli.cpp'])
@@ -99,6 +100,6 @@ executable('airconv', airconv_src + airconv_cli_src,
 
 endif
 
-if cpu_family == 'x86_64' or cpu_family == 'aarch64' or not dxmt_crossbuild
+if cpu_family == 'x86_64' or dxmt_native
   subdir('darwin')
 endif

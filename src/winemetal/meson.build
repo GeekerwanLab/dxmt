@@ -1,7 +1,8 @@
 winemetal_src = [
   'main.c',
   'airconv_thunks.c',
-  'winemetal_thunks.c'
+  'winemetal_thunks.c',
+  'wmt_api_census.c'
 ]
 
 winemetal_ld_args = []
@@ -57,6 +58,6 @@ custom_target('postprocess_lib',
   build_by_default : true
 )
 
-if cpu_family == 'x86_64' or cpu_family == 'aarch64'
+if cpu_family == 'x86_64'
   subdir('unix')
 endif

@@ -39,6 +39,8 @@ public:
 
   void changeGammaRamp(const DXMTGammaRamp *gamma_ramp);
 
+  void setDisplaySyncEnabled(bool enabled);
+
   class PresentState {
   public:
     DXMTPresentMetadata metadata;
@@ -65,11 +67,8 @@ public:
 
   PresentState synchronizeLayerProperties();
 
-  WMT::MetalDrawable encodeCommands(
-      WMT::CommandBuffer cmdbuf, WMT::Texture backbuffer, DXMTPresentMetadata metadata,
-      std::function<void(WMT::RenderCommandEncoder)> &&wait_fences,
-      std::function<void(WMT::RenderCommandEncoder)> &&update_fences
-  );
+  WMT::MetalDrawable
+  encodeCommands(WMT::CommandBuffer cmdbuf, WMT::Fence fence, WMT::Texture backbuffer, DXMTPresentMetadata metadata);
 
 private:
   void buildRenderPipelineState(bool is_pq, bool with_hdr_metadata, bool is_ms, bool gamma_enable);

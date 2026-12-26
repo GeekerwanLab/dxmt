@@ -83,6 +83,37 @@ struct unixcall_mtldevice_newdepthstencilstate {
   obj_handle_t ret;
 };
 
+struct unixcall_mtldevice_heaptexturesizealign {   /* ml1072 */
+  obj_handle_t device;
+  struct WMTMemoryPointer info;
+  uint64_t ret_size;
+  uint64_t ret_align;
+};
+struct unixcall_mtldevice_newplacementheap {
+  obj_handle_t device;
+  uint64_t size;
+  uint64_t options;
+  obj_handle_t ret;
+};
+struct unixcall_mtlheap_newtextureatoffset {
+  obj_handle_t heap;
+  struct WMTMemoryPointer info;
+  uint64_t offset;
+  obj_handle_t ret;
+};
+struct unixcall_mtldevice_heapbuffersizealign {   /* ml1145 */
+  obj_handle_t device;
+  uint64_t length;
+  uint64_t options;
+  uint64_t ret_size;
+  uint64_t ret_align;
+};
+struct unixcall_mtlheap_newbufferatoffset {   /* ml1145 */
+  obj_handle_t heap;
+  struct WMTMemoryPointer info;
+  uint64_t offset;
+  obj_handle_t ret;
+};
 struct unixcall_mtldevice_newtexture {
   obj_handle_t device;
   struct WMTMemoryPointer info;
@@ -131,9 +162,25 @@ struct unixcall_mtldevice_newrenderpso {
   obj_handle_t ret_pso;
 };
 
+struct unixcall_mtldevice_newrenderpso_vd {
+  obj_handle_t device;
+  struct WMTConstMemoryPointer info;
+  struct WMTConstMemoryPointer vd;
+  obj_handle_t ret_error;
+  obj_handle_t ret_pso;
+};
+
 struct unixcall_mtldevice_newmeshrenderpso {
   obj_handle_t device;
   struct WMTConstMemoryPointer info;
+  obj_handle_t ret_error;
+  obj_handle_t ret_pso;
+};
+
+struct unixcall_mtldevice_newgeompso {   /* ml927 */
+  obj_handle_t device;
+  struct WMTConstMemoryPointer info;
+  struct WMTConstMemoryPointer ge;
   obj_handle_t ret_error;
   obj_handle_t ret_pso;
 };
@@ -230,7 +277,7 @@ struct unixcall_create_metal_view_from_hwnd {
 };
 
 struct unixcall_enumerate {
-  obj_handle_t enumerable;
+  obj_handle_t enumeratable;
   uint64_t start;
   uint64_t buffer_size;
   struct WMTMemoryPointer buffer;
@@ -349,26 +396,15 @@ struct unixcall_mtlsharedevent_waituntilsignaledvalue {
   bool ret_timeout;
 };
 
-struct unixcall_mtlcountersamplebuffer_newtimestampbuffer {
-  obj_handle_t device;
-  uint32_t sample_count;
-  uint32_t shared;
-  obj_handle_t ret;
-};
-
-struct unixcall_mtlcountersamplebuffer_resolvecounterrange {
-  obj_handle_t sample_buffer;
-  uint32_t start;
-  uint32_t len;
-  struct WMTMemoryPointer data_out;
-  uint64_t data_length;
-};
-
-struct unixcall_mtlcommandbuffer_blitcommandencoderwithsamplebuffers {
-  obj_handle_t cmdbuf;
-  struct WMTMemoryPointer attachments;
-  uint64_t num_attachments;
-  obj_handle_t ret;
+/* MADEIRA (WOW64_DESIGN.md section 8.4, measurement 2): argument block of the
+ * empty unix call. Two fixed-width 64-bit fields, so it is 16 bytes and
+ * layout-identical on i386 and on LP64 -- a realistic small block, and one
+ * with no embedded pointer, so the same handler serves both dispatch tables.
+ * Neither field is read or written; they exist so the measured call carries a
+ * block at all, the way every real slot does. */
+struct unixcall_d3d9_nop {
+  uint64_t arg0;
+  uint64_t arg1;
 };
 
 #pragma pack(pop)

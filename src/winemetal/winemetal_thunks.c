@@ -1,4 +1,4 @@
-#ifdef _WIN32
+#ifndef DXMT_NATIVE
 #define WINEMETAL_API __declspec(dllexport)
 #else
 #define WINEMETAL_API
@@ -9,11 +9,35 @@
 #include "assert.h"
 #include "string.h"
 
+/* ml761: top-level API census.
+ *
+ * Counts every call across the single PE->unix boundary, so all 114 entries
+ * are measured consistently rather than by instrumenting call sites one at a
+ * time. Names come from wmt_api_names.h, generated from the same dispatch
+ * table the codes index -- a second hand-numbered list would drift and
+ * silently attribute calls to the wrong function.
+ *
+ * This exists because a packed command batch carries GUEST handles, which are
+ * raw pointer casts and meaningless on another machine. Before resource
+ * creation can be redirected, we need to know exactly which calls produce and
+ * consume handles in a real workload -- the same reason the command census
+ * came before the wire schema.
+ *
+ * Atomic counters, summary only. Pipeline and resource work may be
+ * multithreaded even where rendering is not, and per-call logging would
+ * distort the very workload being measured.
+ */
+#include "wmt_api_names.h"
+#include <stdatomic.h>
+
+extern void wmt_api_census_note(unsigned code);
+
 #ifdef NDEBUG
-#define UNIX_CALL(code, params) WINE_UNIX_CALL(code, params)
+#define UNIX_CALL(code, params) do { wmt_api_census_note(code); WINE_UNIX_CALL(code, params); } while (0)
 #else
 #define UNIX_CALL(code, params)                                                                                        \
   {                                                                                                                    \
+    wmt_api_census_note(code);                                                                                         \
     NTSTATUS status = WINE_UNIX_CALL(code, params);                                                                    \
     assert(!status && "unix call failed");                                                                             \
   }
@@ -767,7 +791,7 @@ MTLCommandBuffer_logs(obj_handle_t cmdbuf) {
 WINEMETAL_API uint64_t
 MTLLogContainer_enumerate(obj_handle_t logs, uint64_t start, uint64_t buffer_size, obj_handle_t *buffer) {
   struct unixcall_enumerate params;
-  params.enumerable = logs;
+  params.enumeratable = logs;
   params.start = start;
   params.buffer_size = buffer_size;
   WMT_MEMPTR_SET(params.buffer, buffer);
@@ -786,10 +810,10 @@ CGColorSpace_checkColorSpaceSupported(enum WMTColorSpace colorspace) {
 }
 
 WINEMETAL_API bool
-MetalLayer_setColorSpace(obj_handle_t layer, enum WMTColorSpace colorspace) {
+MetalLayer_setColorSpace(obj_handle_t layer, enum WMTColorSpace colorpsace) {
   struct unixcall_generic_obj_uint64_uint64_ret params;
   params.handle = layer;
-  params.arg = colorspace;
+  params.arg = colorpsace;
   params.ret = 0;
   UNIX_CALL(93, &params);
   return params.ret;
@@ -1119,63 +1143,164 @@ MTLSharedEvent_waitUntilSignaledValue(obj_handle_t event, uint64_t value, uint64
   return params.ret_timeout;
 }
 
-WINEMETAL_API obj_handle_t
-MTLCounterSampleBuffer_newTimestampBuffer(obj_handle_t device, uint32_t sample_count, bool shared) {
-  struct unixcall_mtlcountersamplebuffer_newtimestampbuffer params;
-  params.device = device;
-  params.sample_count = sample_count;
-  params.shared = shared;
-  params.ret = 0;
-  UNIX_CALL(127, &params);
-  return params.ret;
-}
-
+/* MADEIRA (WOW64_DESIGN.md section 8.4, measurement 2): the empty unix call.
+ *
+ * WINE_UNIX_CALL directly rather than UNIX_CALL, on purpose and in both build
+ * configurations:
+ *
+ *  - UNIX_CALL calls wmt_api_census_note() first, and in a debug build also
+ *    asserts the status. This function exists to report a number in
+ *    nanoseconds; instrumenting the one call whose entire job is to be
+ *    measured would fold the census's own atomic add into the answer.
+ *  - The block is not read back, so there is no status to act on beyond what
+ *    the caller can see. A NULL slot (ntdll returns STATUS_INVALID_PARAMETER)
+ *    or an unbound unixlib would still fail loudly, because the benchmark
+ *    checks for an implausibly small ns/call rather than assuming success.
+ *
+ * Slot 150; see the tables in unix/winemetal_unix.c. */
 WINEMETAL_API void
-MTLCounterSampleBuffer_resolveCounterRange(
-    obj_handle_t sample_buffer, uint32_t start, uint32_t len, void *data_out, uint64_t data_length
-) {
-  struct unixcall_mtlcountersamplebuffer_resolvecounterrange params;
-  params.sample_buffer = sample_buffer;
-  params.start = start;
-  params.len = len;
-  params.data_length = data_length;
-  WMT_MEMPTR_SET(params.data_out, data_out);
-  UNIX_CALL(128, &params);
+WMTNop(uint64_t a, uint64_t b) {
+  struct unixcall_d3d9_nop params;
+  params.arg0 = a;
+  params.arg1 = b;
+  WINE_UNIX_CALL(150, &params);
 }
 
+/* madeira-d3d12: runtime DXIL -> metallib conversion.
+ *
+ * Slot 127, appended. The argument block is described once in
+ * research/madeira-d3d12/src/madeira_ir_abi.h and passed straight through;
+ * winemetal does not interpret it, so the D3D12 runtime and the converter
+ * service are the only two places that need to agree on its shape. */
+WINEMETAL_API void
+MadeiraIRConvert(void *args) {
+  UNIX_CALL(127, args);
+}
+
+/* Slot 128: render pipeline with a vertex descriptor (see winemetal.h). */
 WINEMETAL_API obj_handle_t
-MTLCommandBuffer_blitCommandEncoderWithSampleBuffers(
-    obj_handle_t cmdbuf, struct WMTSampleBufferAttachmentInfo *sample_buffer_attachments,
-    uint64_t num_sample_buffer_attachments) {
-  struct unixcall_mtlcommandbuffer_blitcommandencoderwithsamplebuffers params;
-  params.cmdbuf = cmdbuf;
-  WMT_MEMPTR_SET(params.attachments, sample_buffer_attachments);
-  params.num_attachments = num_sample_buffer_attachments;
+MTLDevice_newRenderPipelineStateVD(obj_handle_t device, const struct WMTRenderPipelineInfo *info,
+                                   const struct WMTVertexDescriptorInfo *vd, obj_handle_t *err_out) {
+  struct unixcall_mtldevice_newrenderpso_vd params;
+  params.device = device;
+  WMT_MEMPTR_SET(params.info, info);
+  WMT_MEMPTR_SET(params.vd, vd);
+  params.ret_error = 0;
+  params.ret_pso = 0;
+  UNIX_CALL(128, &params);
+  if (err_out)
+    *err_out = params.ret_error;
+  return params.ret_pso;
+}
+
+/* ml880: residency sets, slots 129-132. */
+WINEMETAL_API obj_handle_t
+MTLDevice_newResidencySet(obj_handle_t device, uint64_t initial_capacity) {
+  struct unixcall_generic_obj_uint64_obj_ret params;
+  params.handle = device;
+  params.arg = initial_capacity;
   params.ret = 0;
   UNIX_CALL(129, &params);
   return params.ret;
 }
 
-WINEMETAL_API uint64_t
-MTLCommandBuffer_property(obj_handle_t cmdbuf, enum WMTCommandBufferProperty prop) {
-  struct unixcall_generic_obj_uint64_uint64_ret params;
-  params.handle = cmdbuf;
-  params.arg = prop;
+WINEMETAL_API void
+MTLResidencySet_addAllocation(obj_handle_t set, obj_handle_t allocation) {
+  struct unixcall_generic_obj_obj_noret params;
+  params.handle = set;
+  params.arg = allocation;
   UNIX_CALL(130, &params);
+}
+
+WINEMETAL_API void
+MTLResidencySet_commit(obj_handle_t set) {
+  struct unixcall_generic_obj_noret params;
+  params.handle = set;
+  UNIX_CALL(131, &params);
+}
+
+WINEMETAL_API void
+MTLCommandQueue_addResidencySet(obj_handle_t queue, obj_handle_t set) {
+  struct unixcall_generic_obj_obj_noret params;
+  params.handle = queue;
+  params.arg = set;
+  UNIX_CALL(132, &params);
+}
+
+/* ml927: geometry-shader emulation pipeline, slot 133. */
+WINEMETAL_API obj_handle_t
+MTLDevice_newGeometryEmulationPipelineState(obj_handle_t device, const struct WMTMeshRenderPipelineInfo *info,
+                                            const struct WMTGeometryEmulationInfo *ge, obj_handle_t *err_out) {
+  struct unixcall_mtldevice_newgeompso params;
+  params.device = device;
+  WMT_MEMPTR_SET(params.info, info);
+  WMT_MEMPTR_SET(params.ge, ge);
+  params.ret_error = 0;
+  params.ret_pso = 0;
+  UNIX_CALL(133, &params);
+  if (err_out)
+    *err_out = params.ret_error;
+  return params.ret_pso;
+}
+
+WINEMETAL_API void
+MTLResidencySet_removeAllocation(obj_handle_t set, obj_handle_t allocation) {
+  struct unixcall_generic_obj_obj_noret params;
+  params.handle = set;
+  params.arg = allocation;
+  UNIX_CALL(134, &params);
+}
+
+WINEMETAL_API void
+MTLDevice_heapTextureSizeAndAlign(obj_handle_t device, const struct WMTTextureInfo *info, uint64_t *size, uint64_t *align) {
+  struct unixcall_mtldevice_heaptexturesizealign params;
+  params.device = device;
+  WMT_MEMPTR_SET(params.info, (void *)info);
+  params.ret_size = 0; params.ret_align = 0;
+  UNIX_CALL(135, &params);
+  *size = params.ret_size; *align = params.ret_align;
+}
+
+WINEMETAL_API obj_handle_t
+MTLDevice_newPlacementHeap(obj_handle_t device, uint64_t size, enum WMTResourceOptions options) {
+  struct unixcall_mtldevice_newplacementheap params;
+  params.device = device; params.size = size; params.options = options; params.ret = 0;
+  UNIX_CALL(136, &params);
   return params.ret;
 }
 
 WINEMETAL_API obj_handle_t
-MTLDevice_newTileRenderPipelineState(
-    obj_handle_t device, const struct WMTTileRenderPipelineInfo *info, obj_handle_t *err_out
-) {
-  struct unixcall_mtldevice_newrenderpso params;
-  params.device = device;
+MTLHeap_newTextureAtOffset(obj_handle_t heap, struct WMTTextureInfo *info, uint64_t offset) {
+  struct unixcall_mtlheap_newtextureatoffset params;
+  params.heap = heap;
   WMT_MEMPTR_SET(params.info, info);
-  params.ret_error = 0;
-  params.ret_pso = 0;
-  UNIX_CALL(131, &params);
-  if (err_out)
-    *err_out = params.ret_error;
-  return params.ret_pso;
+  params.offset = offset; params.ret = 0;
+  UNIX_CALL(137, &params);
+  return params.ret;
+}
+
+/* ml1145: slots 139-140, see winemetal.h. */
+WINEMETAL_API void
+MTLDevice_heapBufferSizeAndAlign(obj_handle_t device, uint64_t length, enum WMTResourceOptions options, uint64_t *size, uint64_t *align) {
+  struct unixcall_mtldevice_heapbuffersizealign params;
+  params.device = device; params.length = length; params.options = options;
+  params.ret_size = 0; params.ret_align = 0;
+  UNIX_CALL(139, &params);
+  *size = params.ret_size; *align = params.ret_align;
+}
+
+WINEMETAL_API obj_handle_t
+MTLHeap_newBufferAtOffset(obj_handle_t heap, struct WMTBufferInfo *info, uint64_t offset) {
+  struct unixcall_mtlheap_newbufferatoffset params;
+  params.heap = heap;
+  WMT_MEMPTR_SET(params.info, info);
+  params.offset = offset; params.ret = 0;
+  UNIX_CALL(140, &params);
+  return params.ret;
+}
+
+/* ml1098: slot 138, see winemetal.h. */
+WINEMETAL_API void
+MadeiraCtl(struct madeira_ctl_args *args) {
+  UNIX_CALL(138, args);
 }

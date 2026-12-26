@@ -204,14 +204,6 @@ class Fence : public Object {
 public:
 };
 
-class CounterSampleBuffer : public Object {
-public:
-  void
-  resolveCounterRange(uint32_t start, uint32_t len, void *data_out, uint64_t data_length) {
-    MTLCounterSampleBuffer_resolveCounterRange(handle, start, len, data_out, data_length);
-  }
-};
-
 class Resource : public Object {
 public:
 };
@@ -435,6 +427,28 @@ public:
     MTLRenderCommandEncoder_encodeCommands(handle, (const wmtcmd_base *)&cmd);
   }
 
+  /* MADEIRA (WOW64_DESIGN.md section 7.11): the argument-table sampler bind and
+   * the depth-stencil state bind the Direct3D 9 internal passes need. */
+  void
+  setFragmentSamplerState(SamplerState sampler, uint8_t index) {
+    struct wmtcmd_render_setsamplerstate cmd;
+    cmd.type = WMTRenderCommandSetFragmentSamplerState;
+    cmd.next.set(nullptr);
+    cmd.sampler = sampler;
+    cmd.index = index;
+    MTLRenderCommandEncoder_encodeCommands(handle, (const wmtcmd_base *)&cmd);
+  };
+
+  void
+  setDepthStencilState(DepthStencilState dsso, uint8_t stencil_ref = 0) {
+    struct wmtcmd_render_setdsso cmd;
+    cmd.type = WMTRenderCommandSetDSSO;
+    cmd.next.set(nullptr);
+    cmd.dsso = dsso;
+    cmd.stencil_ref = stencil_ref;
+    MTLRenderCommandEncoder_encodeCommands(handle, (const wmtcmd_base *)&cmd);
+  };
+
   void
   setViewport(WMTViewport viewport) {
     struct wmtcmd_render_setviewports cmd;
@@ -488,19 +502,6 @@ public:
     cmd.type = WMTBlitCommandUpdateFence;
     cmd.next.set(nullptr);
     cmd.fence = fence.handle;
-    MTLBlitCommandEncoder_encodeCommands(handle, (const wmtcmd_base *)&cmd);
-  }
-
-  void
-  resolveCounters(CounterSampleBuffer sample_buffer, uint32_t start, uint32_t len, Buffer dst, uint64_t dst_offset) {
-    struct wmtcmd_blit_resolvecounters cmd;
-    cmd.type = WMTBlitCommandResolveCounters;
-    cmd.next.set(nullptr);
-    cmd.sample_buffer = sample_buffer.handle;
-    cmd.start = start;
-    cmd.len = len;
-    cmd.dst_buffer = dst.handle;
-    cmd.dst_offset = dst_offset;
     MTLBlitCommandEncoder_encodeCommands(handle, (const wmtcmd_base *)&cmd);
   }
 };
@@ -614,11 +615,6 @@ public:
     return LogContainer{MTLCommandBuffer_logs(handle)};
   }
 
-  uint64_t
-  gpuEndTime() {
-    return MTLCommandBuffer_property(handle, WMTCommandBufferPropertyGPUEndTime);
-  }
-
   void
   encodeSignalEvent(Event event, uint64_t value) {
     return MTLCommandBuffer_encodeSignalEvent(handle, event.handle, value);
@@ -637,11 +633,6 @@ public:
   BlitCommandEncoder
   blitCommandEncoder() {
     return BlitCommandEncoder{MTLCommandBuffer_blitCommandEncoder(handle)};
-  }
-
-  BlitCommandEncoder
-  blitCommandEncoderWithSampleBuffers(WMTSampleBufferAttachmentInfo *attachments, uint64_t num_attachments) {
-    return BlitCommandEncoder{MTLCommandBuffer_blitCommandEncoderWithSampleBuffers(handle, attachments, num_attachments)};
   }
 
   ComputeCommandEncoder
@@ -827,11 +818,6 @@ public:
     return Reference<RenderPipelineState>(MTLDevice_newMeshRenderPipelineState(handle, &info, &error.handle));
   }
 
-  Reference<RenderPipelineState>
-  newRenderPipelineState(const WMTTileRenderPipelineInfo &info, Error &error) {
-    return Reference<RenderPipelineState>(MTLDevice_newTileRenderPipelineState(handle, &info, &error.handle));
-  }
-
   Reference<Fence>
   newFence() {
     return Reference<Fence>(MTLDevice_newFence(handle));
@@ -900,11 +886,6 @@ public:
   Reference<Texture>
   newSharedTexture(WMTTextureInfo &info) {
     return Reference<Texture>(MTLDevice_newSharedTexture(handle, &info));
-  }
-
-  Reference<CounterSampleBuffer>
-  newCounterSampleBuffer(uint32_t sample_count, bool shared = true) {
-    return Reference<CounterSampleBuffer>(MTLCounterSampleBuffer_newTimestampBuffer(handle, sample_count, shared));
   }
 };
 
@@ -1112,22 +1093,6 @@ InitializeMeshRenderPipelineInfo(WMTMeshRenderPipelineInfo &info) {
   info.payload_memory_length = 0;
   info.mesh_tgsize_is_multiple_of_sgwidth = 0;
   info.object_tgsize_is_multiple_of_sgwidth = 0;
-  info.binary_archive_for_serialization = NULL_OBJECT_HANDLE;
-  info.binary_archives_for_lookup.set(nullptr);
-  info.num_binary_archives_for_lookup = 0;
-  info.fail_on_binary_archive_miss = false;
-}
-
-inline void
-InitializeTileRenderPipelineInfo(WMTTileRenderPipelineInfo &info) {
-  for (unsigned i = 0; i < 8; i++) {
-    info.color_formats[i] = WMTPixelFormatInvalid;
-  }
-  info.tile_function = NULL_OBJECT_HANDLE;
-  info.immutable_tile_buffers = 0;
-  info.raster_sample_count = 1;
-  info.tgsize_matches_tile_size = 0;
-
   info.binary_archive_for_serialization = NULL_OBJECT_HANDLE;
   info.binary_archives_for_lookup.set(nullptr);
   info.num_binary_archives_for_lookup = 0;

@@ -1,10 +1,15 @@
 #pragma once
 #include "Metal.hpp"
 #include "thread.hpp"
+#include <string>
 
 namespace dxmt {
 
-constexpr int kDXMTShaderCacheVersion = 18;
+constexpr int kDXMTShaderCacheVersion = 18; /* madeira-bcd: vertex fetch bounds; madeira-bcd: byte-aligned vertex fetch */
+
+// Base directory every DXMT cache lives under, so the Metal shader cache and
+// this one cannot disagree about where that is.
+std::string GetDXMTShaderCacheDirectory();
 
 class ShaderCache {
 public:

@@ -17,6 +17,7 @@ struct BufferViewInfo {
 
 class D3D11Buffer : public TResourceBase<tag_buffer> {
 private:
+  Rc<Buffer> buffer_;
 #ifdef DXMT_DEBUG
   std::string debug_name;
 #endif
@@ -28,37 +29,45 @@ private:
   using SRVBase = TResourceViewBase<tag_shader_resource_view<D3D11Buffer>>;
 
   class TBufferSRV : public SRVBase {
+    BufferViewInfo info;
 
   public:
     TBufferSRV(
         const tag_shader_resource_view<>::DESC1 *pDesc, D3D11Buffer *pResource, MTLD3D11Device *pDevice,
         BufferViewInfo const &info
     ) :
-        SRVBase(pDesc, pResource, pDevice) {
-      buffer_ = pResource->buffer_.ptr();
-      view_id_ = info.viewKey;
-      slice_ = {info.byteOffset, info.byteWidth, info.viewElementOffset, info.viewElementWidth };
-      subset_ = ResourceSubsetState(info.byteOffset, info.byteWidth);
-    }
+        SRVBase(pDesc, pResource, pDevice),
+        info(info) {}
 
     ~TBufferSRV() {}
+
+    Rc<Buffer> buffer() final { return resource->buffer_; };
+    Rc<Texture> texture() final { return {}; };
+    unsigned viewId() final { return info.viewKey;};
+    BufferSlice bufferSlice() final { return {info.byteOffset, info.byteWidth, info.viewElementOffset, info.viewElementWidth };}
   };
 
   using UAVBase = TResourceViewBase<tag_unordered_access_view<D3D11Buffer>>;
 
   class UAVWithCounter : public UAVBase {
+  private:
+    BufferViewInfo info;
+    Rc<Buffer> counter_;
+
   public:
     UAVWithCounter(
         const tag_unordered_access_view<>::DESC1 *pDesc, D3D11Buffer *pResource, MTLD3D11Device *pDevice,
         BufferViewInfo const &info, Rc<Buffer>&& counter
     ) :
-        UAVBase(pDesc, pResource, pDevice) {
-      buffer_ = pResource->buffer_.ptr();
-      view_id_ = info.viewKey;
-      slice_ = {info.byteOffset, info.byteWidth, info.viewElementOffset, info.viewElementWidth };
-      counter_ = std::move(counter);
-      subset_ = ResourceSubsetState(info.byteOffset, info.byteWidth);
-    }
+        UAVBase(pDesc, pResource, pDevice),
+        info(info),
+        counter_(std::move(counter)) {}
+
+    Rc<Buffer> buffer() final { return resource->buffer_; };
+    Rc<Texture> texture() final { return {}; };
+    unsigned viewId() final { return info.viewKey;};
+    BufferSlice bufferSlice() final { return {info.byteOffset, info.byteWidth, info.viewElementOffset, info.viewElementWidth };}
+    Rc<Buffer> counter() final { return counter_; };
   };
 
 public:
@@ -74,7 +83,7 @@ public:
     if (pDesc->Usage != D3D11_USAGE_DYNAMIC) {
       if (pInitialData)
         flags.set(BufferAllocationFlag::GpuManaged);
-      else if (pDesc->BindFlags & kD3D11OutputBindFlags)
+      else if (pDesc->BindFlags & kD3D11OuputBindFlags)
         flags.set(BufferAllocationFlag::GpuPrivate);
       else
         flags.set(BufferAllocationFlag::GpuManaged);
@@ -84,7 +93,7 @@ public:
       flags.set(BufferAllocationFlag::CpuPlaced);
 #endif
     }
-    auto allocation = buffer_->allocate(flags);
+    auto allocation = buffer_->allocate(flags, "d3d11_buffer:CreateBuffer");
     auto &initializer = device->GetDXMTDevice().queue().initializer;
     if (pInitialData) {
       allocation->updateContents(0, pInitialData->pSysMem, pDesc->ByteWidth);
@@ -95,7 +104,7 @@ public:
     D3D11_ASSERT(_.ptr() == nullptr);
     structured = pDesc->MiscFlags & D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
     allow_raw_view = pDesc->MiscFlags & D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS;
-    if (!(desc.BindFlags & kD3D11OutputBindFlags)) {
+    if (!(desc.BindFlags & kD3D11OuputBindFlags)) {
       dynamic_ = new DynamicBuffer(buffer_.ptr(), flags);
     }
   }
@@ -109,6 +118,18 @@ public:
     return TResourceBase<tag_buffer>::QueryInterface(riid, ppvObject);
   }
 
+  Rc<Buffer>
+  buffer() final {
+    return buffer_;
+  };
+  Rc<Texture>
+  texture() final {
+    return {};
+  };
+  BufferSlice
+  bufferSlice() final {
+    return {0, desc.ByteWidth, 0, 0};
+  }
   Rc<StagingResource>
   staging(UINT Subresource) final {
     return nullptr;
@@ -230,11 +251,7 @@ public:
       viewElementWidth = finalDesc.Buffer.NumElements * (desc.StructureByteStride >> 2);
       if (finalDesc.Buffer.Flags & (D3D11_BUFFER_UAV_FLAG_APPEND | D3D11_BUFFER_UAV_FLAG_COUNTER)) {
         counter = new dxmt::Buffer(sizeof(uint32_t), m_parent->GetMTLDevice());
-        auto allocation = counter->allocate(BufferAllocationFlag::GpuManaged | BufferAllocationFlag::NoTracking);
-        const uint32_t initial_counter = 0;
-        allocation->updateContents(0, &initial_counter, sizeof(initial_counter));
-        allocation->buffer().didModifyRange(0, sizeof(initial_counter));
-        counter->rename(std::move(allocation));
+        counter->rename(counter->allocate(BufferAllocationFlag::GpuManaged, "d3d11_buffer:counter"));
       }
     } else if (finalDesc.Buffer.Flags & D3D11_BUFFER_UAV_FLAG_RAW) {
       if (!allow_raw_view)

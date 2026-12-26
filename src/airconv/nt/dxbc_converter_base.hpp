@@ -490,7 +490,7 @@ public:
   }
 
   bool
-  IsInfinity(llvm::Value *Value) const {
+  IsInifinity(llvm::Value *Value) const {
     return llvm::isa<llvm::ConstantFP>(Value) && llvm::cast<llvm::ConstantFP>(Value)->isInfinity();
   }
 

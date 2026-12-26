@@ -7,7 +7,6 @@
 #include "rc/util_rc_ptr.hpp"
 #include "thread.hpp"
 #include "util_flags.hpp"
-#include "util_svector.hpp"
 
 namespace dxmt {
 
@@ -24,7 +23,7 @@ enum class BufferAllocationFlag : uint32_t {
   CpuPlaced = 6,
 };
 
-typedef uint64_t BufferViewKey;
+typedef unsigned BufferViewKey;
 
 struct BufferViewDescriptor {
   WMTPixelFormat format;
@@ -45,6 +44,12 @@ struct BufferView {
 };
 
 class BufferAllocation : public Allocation {
+public:
+  uint64_t census_bytes_ = 0;   /* ml677 */
+  uint32_t census_storage_ = 0; /* ml678 */
+  uint32_t census_flags_ = 0;   /* ml678 */
+  const char *census_site_ = nullptr;   /* ml683: creation site label */
+
   friend class Buffer;
 
 public:
@@ -52,6 +57,15 @@ public:
   WMT::Buffer
   buffer() const {
     return obj_;
+  }
+
+  // The allocation's own byte length. Buffer::length() is the logical resource
+  // length; a suballocated allocation backs several renames of it, so a caller
+  // that needs the range actually addressable through this allocation (an
+  // encoder access() range, say) has to ask the allocation, not the resource.
+  uint64_t
+  length() const noexcept {
+    return info_.length;
   }
 
   Flags<BufferAllocationFlag>
@@ -89,10 +103,6 @@ public:
     return current_suballocation_ * stride;
   }
 
-  uint32_t currentSuballocation() {
-    return current_suballocation_;
-  }
-
   void
   updateContents(uint64_t offset, const void *data, uint64_t length, uint32_t suballocation = 0) noexcept {
     if (likely(mappedMemory_ != nullptr && !flags_.test(BufferAllocationFlag::GpuManaged))) {
@@ -103,7 +113,7 @@ public:
   }
 
   DXMT_RESOURCE_RESIDENCY_STATE residencyState;
-  small_vector<GenericAccessTracker, 1> fenceTrackers;
+  EncoderDepKey depkey;
 
 private:
   BufferAllocation(WMT::Device device, const WMTBufferInfo &info, Flags<BufferAllocationFlag> flags);
@@ -116,7 +126,7 @@ private:
   WMTBufferInfo info_;
   uint32_t version_ = 0;
   Flags<BufferAllocationFlag> flags_;
-  small_vector<std::unique_ptr<BufferView>, 1> cached_view_;
+  std::vector<std::unique_ptr<BufferView>> cached_view_;
   void *mappedMemory_;
   uint64_t gpuAddress_;
   uint32_t current_suballocation_ = 0;
@@ -138,7 +148,11 @@ public:
     return current_.ptr();
   }
 
-  Rc<BufferAllocation> allocate(Flags<BufferAllocationFlag> flags);
+  /* ml683: __builtin_return_address(1) gave systematic but UNVERIFIABLE
+   * addresses -- nearest-symbol resolved 998MB to a pipeline constructor,
+   * which makes no sense. An explicit literal at each call site removes the
+   * guesswork entirely. */
+  Rc<BufferAllocation> allocate(Flags<BufferAllocationFlag> flags, const char *site = "?");
 
   Rc<BufferAllocation> rename(Rc<BufferAllocation> &&newAllocation);
 

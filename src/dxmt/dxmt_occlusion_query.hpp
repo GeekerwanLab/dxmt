@@ -6,7 +6,6 @@
 #include <atomic>
 #include <cassert>
 #include <cstdint>
-#include <memory>
 #include <vector>
 
 namespace dxmt {
@@ -127,6 +126,24 @@ public:
     seq_id_issued = seqId;
   }
 
+  /* MADEIRA (ml998): account for a submission that counted NO visibility
+   * samples.  issue() cannot be used for it -- there is no buffer to read --
+   * but the bookkeeping still has to happen, because getValue() reports a
+   * result only once seq_id_issued has caught up with seq_id_end.  With
+   * nothing counted in this submission there is nothing to accumulate.
+   *
+   * Only ever called from ~VisibilityResultReadback, i.e. on the finish
+   * thread and in submission order, after every earlier submission's
+   * readback has issued -- never from the encode thread, where it would mark
+   * the query complete before the samples of an earlier, still running
+   * submission had been added.  See ArgumentEncodingContext::flushCommands. */
+  void
+  issueEmpty(uint64_t seqId) {
+    assert(seqId >= seq_id_begin);
+    assert(seqId <= seq_id_end);
+    seq_id_issued = seqId;
+  }
+
   bool
   getValue(uint64_t *value) {
     if (seq_id_end <= seq_id_issued) {
@@ -166,6 +183,12 @@ public:
       queries(queries) {
         visibility_result_heap_info.options = WMTResourceHazardTrackingModeUntracked;
         visibility_result_heap_info.memory.set(nullptr);
+        /* MADEIRA (ml998): num_results == 0 is a submission that counted no
+         * samples but ends a query (see flushCommands). It needs no buffer,
+         * only the in-order issueEmpty() in the destructor. */
+        visibility_result_heap_info.length = 0;
+        if (!num_results)
+          return;
 #ifdef __i386__
         visibility_result_heap_info.memory.set(wsi::aligned_malloc(num_results * sizeof(uint64_t), DXMT_PAGE_SIZE));
 #endif
@@ -174,10 +197,14 @@ public:
       }
   ~VisibilityResultReadback() {
     for (auto query : queries) {
-      query->issue(seq_id, (uint64_t *)visibility_result_heap_info.memory.get(), num_results);
+      if (num_results)
+        query->issue(seq_id, (uint64_t *)visibility_result_heap_info.memory.get(), num_results);
+      else
+        query->issueEmpty(seq_id);
     }
 #ifdef __i386__
-    wsi::aligned_free(visibility_result_heap_info.memory.get());
+    if (num_results)
+      wsi::aligned_free(visibility_result_heap_info.memory.get());
 #endif
   }
 
@@ -189,158 +216,6 @@ public:
   std::vector<Rc<VisibilityResultQuery>> queries;
   WMTBufferInfo visibility_result_heap_info;
   WMT::Reference<WMT::Buffer> visibility_result_heap;
-};
-
-/**
- * TODO: rename the whole file to dxmt_query.hpp
- */
-
-class TimestampQuery {
-public:
-  void
-  incRef() {
-    refcount_.fetch_add(1u, std::memory_order_acquire);
-  }
-  void
-  decRef() {
-    if (refcount_.fetch_sub(1u, std::memory_order_release) == 1u)
-      delete this;
-  }
-
-  bool
-  getValue(uint64_t *value) {
-    if (cached_value_ == ~0ull)
-      return false;
-
-    *value = cached_value_;
-    return true;
-  }
-
-  void
-  issue(uint64_t sampled_data) {
-    cached_value_ = sampled_data;
-  }
-
-private:
-  uint64_t cached_value_ = ~0ull;
-  std::atomic<uint32_t> refcount_ = {0u};
-};
-
-using TimestampQueryList = std::vector<std::pair<Rc<TimestampQuery>, uint64_t>>;
-
-class TimestampReadbackSBuf {
-public:
-  TimestampReadbackSBuf(
-      WMT::Device device, WMT::CommandBuffer cmdbuf, uint64_t num_samples, TimestampQueryList &&queries
-  ) :
-      queries_(std::move(queries)),
-      num_samples_(num_samples) {
-    sample_buffer_ = device.newCounterSampleBuffer(num_samples, true);
-  }
-
-  ~TimestampReadbackSBuf() {
-    // TODO: small_vector opt
-    std::vector<uint64_t> results(num_samples_);
-    sample_buffer_.resolveCounterRange(0, num_samples_, results.data(), num_samples_ * sizeof(uint64_t));
-    for (const auto &[query, sample_index] : queries_) {
-      query->issue(results[sample_index]);
-    }
-  }
-
-  TimestampReadbackSBuf(const TimestampReadbackSBuf &) = delete;
-  TimestampReadbackSBuf(TimestampReadbackSBuf &&) = delete;
-
-  WMT::CounterSampleBuffer
-  sampleBuffer() {
-    return sample_buffer_;
-  };
-
-private:
-  TimestampQueryList queries_;
-  WMT::Reference<WMT::CounterSampleBuffer> sample_buffer_;
-  uint64_t num_samples_;
-};
-
-class TimestampReadbackCBuf {
-public:
-  TimestampReadbackCBuf(
-      WMT::Device device, WMT::CommandBuffer cmdbuf, uint64_t num_samples, TimestampQueryList &&queries
-  ) :
-      queries_(std::move(queries)),
-      num_samples_(num_samples),
-      cmdbuf_(cmdbuf) {}
-
-  ~TimestampReadbackCBuf() {
-    // TODO: small_vector opt
-    std::vector<uint64_t> results(num_samples_);
-    /**
-    There is no implicit relationship between `gpuEndTime` and order of commit, but we still want a later issued query
-    to return a timestamp greater or equal to previous ones, so check and use maximum.
-
-    `thread_local` makes sense because this destructor is only called on 1. finishing thread 2. (abnormal) device
-    destruction
-    */
-    thread_local uint64_t latest_ts_on_finish_thread = 0;
-    latest_ts_on_finish_thread = std::max(cmdbuf_.gpuEndTime(), latest_ts_on_finish_thread);
-    std::fill(results.begin(), results.end(), latest_ts_on_finish_thread);
-    for (const auto &[query, sample_index] : queries_) {
-      query->issue(results[sample_index]);
-    }
-  }
-
-  TimestampReadbackCBuf(const TimestampReadbackCBuf &) = delete;
-  TimestampReadbackCBuf(TimestampReadbackCBuf &&) = delete;
-
-  WMT::CounterSampleBuffer
-  sampleBuffer() {
-    return {};
-  };
-
-private:
-  TimestampQueryList queries_;
-  uint64_t num_samples_;
-  WMT::CommandBuffer cmdbuf_;
-};
-
-// compile-time: choose a timestamp impl: SBuf (sample buffer) or CBuf (command buffer `gpuEndTime`)
-using TimestampReadback = TimestampReadbackCBuf;
-
-class TimestampQueryState {
-public:
-  TimestampQueryState(WMT::Device device) : device_(device) {}
-
-  uint64_t
-  addQuery(TimestampQuery *query) {
-    queries_.push_back({query, num_samples_});
-    return num_samples_++;
-  }
-
-  void
-  coalesceQuery(TimestampQuery *query) {
-    assert(num_samples_);
-    queries_.push_back({query, num_samples_ - 1});
-  }
-
-  std::unique_ptr<TimestampReadback>
-  flush(WMT::CommandBuffer cmdbuf) {
-    if (num_samples_ == 0)
-      return {};
-
-    auto ret = std::make_unique<TimestampReadback>(device_, cmdbuf, num_samples_, std::move(queries_));
-    num_samples_ = 0;
-    queries_ = {};
-    return ret;
-  }
-
-private:
-  uint64_t num_samples_ = 0;
-  TimestampQueryList queries_;
-  WMT::Device device_;
-};
-
-struct QueryReadbacks {
-  std::unique_ptr<VisibilityResultReadback> visibility;
-  std::unique_ptr<TimestampReadback> timestamp;
 };
 
 } // namespace dxmt

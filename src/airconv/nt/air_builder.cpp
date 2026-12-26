@@ -362,11 +362,7 @@ AIRBuilder::CreateSampleCommon(
   }
 
   Tys.push_back(getTextureSampleCoordType(Texture));
-  if (options.sampleNaNToZero) {
-    Ops.push_back(getNaNToZero(Coord));
-  } else {
-    Ops.push_back(Coord);
-  }
+  Ops.push_back(Coord);
 
   if (TexInfo.is_array) {
     Tys.push_back(getIntTy());
@@ -466,11 +462,7 @@ AIRBuilder::CreateSampleCmpCommon(
   Ops.push_back(getInt(1));
 
   Tys.push_back(getTextureSampleCoordType(Texture));
-  if (options.sampleNaNToZero) {
-    Ops.push_back(getNaNToZero(Coord));
-  } else {
-    Ops.push_back(Coord);
-  }
+  Ops.push_back(Coord);
 
   if (TexInfo.is_array) {
     Tys.push_back(getIntTy());
@@ -554,11 +546,7 @@ AIRBuilder::CreateSampleGrad(
   }
 
   Tys.push_back(getTextureSampleCoordType(Texture));
-  if (options.sampleNaNToZero) {
-    Ops.push_back(getNaNToZero(Coord));
-  } else {
-    Ops.push_back(Coord);
-  }
+  Ops.push_back(Coord);
 
   if (TexInfo.is_array) {
     Tys.push_back(getIntTy());
@@ -566,14 +554,9 @@ AIRBuilder::CreateSampleGrad(
   }
 
   Tys.push_back(getTextureSampleCoordType(Texture));
+  Ops.push_back(DerivX);
   Tys.push_back(getTextureSampleCoordType(Texture));
-  if (options.sampleNaNToZero) {
-    Ops.push_back(getNaNToZero(DerivX));
-    Ops.push_back(getNaNToZero(DerivY));
-  } else {
-    Ops.push_back(DerivX);
-    Ops.push_back(DerivY);
-  }
+  Ops.push_back(DerivY);
 
   Tys.push_back(getFloatTy());
   Ops.push_back(MinLOD);
@@ -794,11 +777,7 @@ AIRBuilder::CreateGather(
   }
 
   Tys.push_back(getTextureSampleCoordType(Texture));
-  if (options.sampleNaNToZero) {
-    Ops.push_back(getNaNToZero(Coord));
-  } else {
-    Ops.push_back(Coord);
-  }
+  Ops.push_back(Coord);
 
   if (TexInfo.is_array) {
     Tys.push_back(getIntTy());
@@ -882,11 +861,7 @@ AIRBuilder::CreateGatherCompare(
   Ops.push_back(getInt(1));
 
   Tys.push_back(getTextureSampleCoordType(Texture));
-  if (options.sampleNaNToZero) {
-    Ops.push_back(getNaNToZero(Coord));
-  } else {
-    Ops.push_back(Coord);
-  }
+  Ops.push_back(Coord);
 
   if (TexInfo.is_array) {
     Tys.push_back(getIntTy());
@@ -930,7 +905,7 @@ AIRBuilder::CreateTextureQuery(const Texture &Texture, Value *Handle, Texture::Q
   assert(Texture.kind <= Texture::last_resource_kind);
   auto &TexInfo = TextureInfo[Texture.kind];
 
-  static const char *QUERIES[] = {
+  static const char *QUERYS[] = {
       "get_width", "get_height", "get_depth", "get_array_size", "get_num_mip_levels", "get_num_samples",
   };
 
@@ -967,7 +942,7 @@ AIRBuilder::CreateTextureQuery(const Texture &Texture, Value *Handle, Texture::Q
   }
 
   std::string FnName = "air.";
-  FnName += QUERIES[Query];
+  FnName += QUERYS[Query];
   FnName += "_";
   FnName += TexInfo.air_symbol_suffix;
 
@@ -1007,11 +982,7 @@ AIRBuilder::CreateCalculateLOD(const Texture &Texture, Value *Handle, Value *Sam
   Ops.push_back(Sampler);
 
   Tys.push_back(getTextureSampleCoordType(Texture));
-  if (options.sampleNaNToZero) {
-    Ops.push_back(getNaNToZero(Coord));
-  } else {
-    Ops.push_back(Coord);
-  }
+  Ops.push_back(Coord);
 
   /* access: always 0 = sample */
   Tys.push_back(getIntTy());
@@ -1126,7 +1097,7 @@ AIRBuilder::CreateDiscard() {
 }
 
 CallInst *
-AIRBuilder::CreateBarrier(MemFlags Flags, bool SimdGroup) {
+AIRBuilder::CreateBarrier(MemFlags Flags) {
   auto &Context = getContext();
   auto Attrs = AttributeList::get(
       Context, {{~0U, Attribute::get(Context, Attribute::AttrKind::Convergent)},
@@ -1142,9 +1113,7 @@ AIRBuilder::CreateBarrier(MemFlags Flags, bool SimdGroup) {
   Tys.push_back(getIntTy());
   Ops.push_back(getInt(1)); // always 1 ?
 
-  auto Fn = getModule()->getOrInsertFunction(
-      SimdGroup ? "air.simdgroup.barrier" : "air.wg.barrier", FunctionType::get(getVoidTy(), Tys, false), Attrs
-  );
+  auto Fn = getModule()->getOrInsertFunction("air.wg.barrier", FunctionType::get(getVoidTy(), Tys, false), Attrs);
 
   return builder.CreateCall(Fn, Ops);
 }
@@ -1182,9 +1151,6 @@ AIRBuilder::CreateFMA(Value *X, Value *Y, Value *Z) {
   if (X->getType() != Y->getType() || X->getType() != Z->getType()) {
     debug << "invalid operation: fma has unmatched operand types.\n";
     return nullptr; // TODO
-  }
-  if (options.defuseFma) {
-    return builder.CreateFAdd(builder.CreateFMul(X, Y), Z);
   }
   auto &Context = getContext();
   auto Attrs = AttributeList::get(
@@ -1704,24 +1670,11 @@ AIRBuilder::CreateFPUnOp(FPUnOp Op, Value *Operand, bool FastVariant) {
 }
 
 Value *
-AIRBuilder::CreateIsNaN(Value *Operand) {
-  auto OperandType = Operand->getType();
-  llvm::Value *BitsL31 = getInt(0x7fffffffu);
-  llvm::Value *BitsInf = getInt(0x7f800000u);
-  llvm::Type *TyCast = getIntTy();
-  if (auto TyVec = dyn_cast<llvm::FixedVectorType>(OperandType)) {
-    BitsL31 = builder.CreateVectorSplat(TyVec->getNumElements(), BitsL31);
-    BitsInf = builder.CreateVectorSplat(TyVec->getNumElements(), BitsInf);
-    TyCast = getIntTy(TyVec->getNumElements());
-  }
-  return builder.CreateICmpUGT(builder.CreateAnd(builder.CreateBitCast(Operand, TyCast), BitsL31), BitsInf);
-}
-
-Value *
 AIRBuilder::CreateFPBinOp(FPBinOp Op, Value *LHS, Value *RHS, bool FastVariant) {
   static char const *FnNames[] = {
       "fmax",
       "fmin",
+      "pow",
   };
 
   if (uint32_t(Op) >= std::size(FnNames)) {

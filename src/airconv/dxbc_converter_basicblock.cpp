@@ -25,8 +25,14 @@
 #include "llvm/Support/Error.h"
 #include "llvm/Support/raw_ostream.h"
 #include <stack>
+#include <cstdio>
+#include <cstdlib>
 
 char dxmt::UnsupportedFeature::ID;
+
+namespace dxmt::air {
+extern thread_local int madeira_vfetch_align1; /* madeira-bcd: byte-aligned vertex fetch */
+}
 
 namespace dxmt::dxbc {
 
@@ -204,6 +210,25 @@ IREffect store_at_vec4_array_masked(
   };
 };
 
+/* ml1031: zero an input register whose interpolant the paired vertex stage does
+ * not write. D3D leaves such a read undefined, so zero is a legal value -- and
+ * declaring the stage_in entry instead would make Metal reject the pipeline. */
+IREffect init_input_reg_zero(uint32_t to_reg, uint32_t mask, bool is_int) {
+  return make_effect_bind([=](context ctx) {
+    auto const_index =
+      llvm::ConstantInt::get(ctx.llvm, llvm::APInt{32, to_reg, false});
+    if (is_int)
+      return store_at_vec4_array_masked(
+        ctx.resource.input.ptr_int4, const_index,
+        llvm::ConstantAggregateZero::get(ctx.types._int4), mask
+      );
+    return store_at_vec4_array_masked(
+      ctx.resource.input.ptr_float4, const_index,
+      llvm::ConstantAggregateZero::get(ctx.types._float4), mask
+    );
+  });
+};
+
 IREffect init_input_reg(
   uint32_t with_fnarg_at, uint32_t to_reg, uint32_t mask,
   bool fix_w_component
@@ -309,6 +334,39 @@ pop_output_reg(uint32_t from_reg, uint32_t mask, uint32_t to_element) {
   };
 }
 
+/* ml1109: a render-target output whose register the shader only partly writes
+ * (RDR2's emissive sprites write o1.x into a blended R16F "transparent depth"
+ * target). The unwritten lanes used to be shuffled in as UNDEF, and LLVM folded
+ * the blend equation around an undef source alpha to a constant 0 -- so the
+ * flames landed at depth 0 and the depth-of-field drew a maximal disc around
+ * every lamp. D3D leaves the lanes undefined; the hardware the game was built
+ * against exports (0,0,0,1) for unexported channels, which is what makes the
+ * game's own idiom (blend with the source alpha the shader never wrote) do
+ * what its authors saw. Same convention here. */
+std::function<IRValue(pvalue)> pop_output_reg_fill(uint32_t from_reg, uint32_t mask, uint32_t to_element) {
+  return [=](pvalue ret) {
+    return make_irvalue_bind([=](context ctx) -> IRValue {
+      auto const_index = llvm::ConstantInt::get(ctx.llvm, llvm::APInt{32, from_reg, false});
+      auto ivec4 = co_yield load_from_array_at(ctx.resource.output.ptr_int4, const_index);
+      auto desired_type = ctx.function->getReturnType()->getStructElementType(to_element);
+      if (!llvm::isa<llvm::FixedVectorType>(desired_type) ||
+          llvm::cast<llvm::FixedVectorType>(desired_type)->getNumElements() != 4) {
+        auto value = co_yield to_desired_type_from_int_vec4(ivec4, desired_type, mask);
+        co_return ctx.builder.CreateInsertValue(ret, value, {to_element});
+      }
+      auto value = co_yield to_desired_type_from_int_vec4(ivec4, desired_type, 0xf);
+      auto elem = llvm::cast<llvm::FixedVectorType>(desired_type)->getElementType();
+      for (unsigned i = 0; i < 4; i++) {
+        if (mask & (1u << i)) continue;
+        llvm::Constant *c = elem->isFloatingPointTy() ? llvm::ConstantFP::get(elem, i == 3 ? 1.0 : 0.0)
+                                                      : llvm::ConstantInt::get(elem, i == 3 ? 1 : 0);
+        value = ctx.builder.CreateInsertElement(value, c, (uint64_t)i);
+      }
+      co_return ctx.builder.CreateInsertValue(ret, value, {to_element});
+    });
+  };
+}
+
 std::function<IRValue(pvalue)> pop_output_reg_fix_unorm(uint32_t from_reg, uint32_t mask, uint32_t to_element) {
   return [=](pvalue ret) {
     return make_irvalue_bind([=](context ctx) -> IRValue {
@@ -332,7 +390,7 @@ std::function<IRValue(pvalue)> pop_output_reg_sanitize_pos(uint32_t from_reg, ui
 }
 
 IREffect
-pop_mesh_output_render_target_array_index(uint32_t from_reg, uint32_t mask, pvalue primitive_id) {
+pop_mesh_output_render_taget_array_index(uint32_t from_reg, uint32_t mask, pvalue primitive_id) {
   auto ctx = co_yield get_context();
   auto result = co_yield to_desired_type_from_int_vec4(
       co_yield load_from_array_at(ctx.resource.output.ptr_int4, ctx.builder.getInt32(from_reg)), ctx.types._int, mask
@@ -374,7 +432,8 @@ pop_mesh_output_vertex_data(
 
 IREffect pull_vertex_input(
   air::FunctionSignatureBuilder &func_signature, uint32_t to_reg, uint32_t mask,
-  SM50_IA_INPUT_ELEMENT element_info, uint32_t slot_mask
+  SM50_IA_INPUT_ELEMENT element_info, uint32_t slot_mask,
+  bool madeira_sm4 /* madeira-bcd: vertex fetch bounds */
 ) {
   auto vbuf_table = func_signature.DefineInput(air::ArgumentBindingBuffer{
     .buffer_size = {},
@@ -432,9 +491,45 @@ IREffect pull_vertex_input(
       builder.CreateMul(stride, index),
       builder.getInt32(element_info.aligned_byte_offset)
     );
+    /* madeira-bcd: vertex fetch bounds (tools/patch-dxmt-vfetch-bounds.py) --
+     * D3D10 reads zero past the end of the binding; route such a fetch to the
+     * null-binding branch of pull_vec4_from_addr instead of reading on.
+     * Default: SM 4.x shaders only (madeira_sm4); env 1 = all, 0 = none. */
+    static int madeira_vfetch_mode = -1;
+    static unsigned madeira_vfetch_logged;
+    if (madeira_vfetch_mode < 0) {
+      const char *e = getenv("MADEIRA_VFETCH_BOUNDS");
+      madeira_vfetch_mode = (e && e[0] == '0') ? 0 : (e && e[0] == '1') ? 1 : 2;
+      fprintf(stderr, "[vfetch-bounds] madeira-bcd DXBC vertex fetch bounds %s\n",
+              madeira_vfetch_mode == 0 ? "off (MADEIRA_VFETCH_BOUNDS=0)"
+              : madeira_vfetch_mode == 1 ? "on for every shader (MADEIRA_VFETCH_BOUNDS=1)"
+                                         : "on for SM 4.x vertex shaders");
+    }
+    bool madeira_bounds = madeira_vfetch_mode == 1 || (madeira_vfetch_mode == 2 && madeira_sm4);
+    if (madeira_bounds && ++madeira_vfetch_logged <= 4)
+      fprintf(stderr, "[vfetch-bounds] madeira-bcd bounded attribute (reg %u, slot %u, #%u)\n",
+              (unsigned)element_info.reg, (unsigned)element_info.slot, madeira_vfetch_logged);
+    if (madeira_bounds) {
+      auto vb_length = builder.CreateExtractValue(vertex_buffer_entry, {2});
+      base_addr = builder.CreateSelect(
+        builder.CreateICmpULT(byte_offset, vb_length), base_addr,
+        llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(base_addr->getType()))
+      );
+    }
+    static int madeira_align_mode = -1;
+    if (madeira_align_mode < 0) {
+      const char *e = getenv("MADEIRA_VFETCH_ALIGN1");
+      madeira_align_mode = (e && e[0] == '0') ? 0 : (e && e[0] == '1') ? 1 : 2;
+      fprintf(stderr, "[vfetch-align] madeira-bcd byte-aligned vertex fetch %s\n",
+              madeira_align_mode == 0 ? "off (MADEIRA_VFETCH_ALIGN1=0)"
+              : madeira_align_mode == 1 ? "on for every shader (MADEIRA_VFETCH_ALIGN1=1)"
+                                        : "on for SM 4.x vertex shaders");
+    }
+    air::madeira_vfetch_align1 = madeira_align_mode == 1 || (madeira_align_mode == 2 && madeira_sm4);
     auto vec4 = co_yield air::pull_vec4_from_addr(
       (air::MTLAttributeFormat)element_info.format, base_addr, byte_offset
     );
+    air::madeira_vfetch_align1 = 0;
     if (vec4->getType() == types._float4) {
       co_yield store_at_vec4_array_masked(
         ctx.resource.input.ptr_float4, builder.getInt32(element_info.reg), vec4,

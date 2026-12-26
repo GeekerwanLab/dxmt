@@ -78,6 +78,9 @@ public:
       ctx_state({cmd_queue}),
       d3dmt_(this, mutex) {
         ignore_map_flag_no_wait_ = Config::getInstance().getOption<bool>("d3d11.ignoreMapFlagNoWait", false);
+        /* ml1246: 0 = never rename a staging resource that would need a fresh buffer */
+        staging_rename_budget_ =
+            uint64_t(std::max(0, Config::getInstance().getOption<int>("d3d11.stagingRenameBudgetMB", 256))) << 20;
       }
 
   HRESULT
@@ -242,6 +245,18 @@ public:
         auto result = staging->tryMap(coherent_seq_id, MapType & D3D11_MAP_READ, MapType & D3D11_MAP_WRITE);
         if (result == StagingMapResult::Mapped)
           return E_FAIL;
+        bool rename_refused = false;
+        if (result == StagingMapResult::Renamable && !staging->canRenameWithoutGrowth(coherent_seq_id) &&
+            StagingResource::spare_bytes.load(std::memory_order_relaxed) + staging->length > staging_rename_budget_) {
+          /* ml1246: over budget -- wait for the GPU instead of growing (see dxmt_staging.hpp) */
+          result = StagingMapResult(staging->gpuBusyDistance(coherent_seq_id));
+          rename_refused = true;
+          if (++staging_rename_refusals_ <= 8 || (staging_rename_refusals_ & 255) == 0)
+            ERR("[staging] ml1246 rename refused #", staging_rename_refusals_, ": ", staging->length >> 10,
+                "KB resource, spare ", StagingResource::spare_bytes.load(std::memory_order_relaxed) >> 20,
+                "MB of ", staging_rename_budget_ >> 20, "MB budget -- waiting ", uint64_t(result),
+                " seq for the GPU", (MapFlags & D3D11_MAP_FLAG_DO_NOT_WAIT) ? " (DO_NOT_WAIT: busy)" : "");
+        }
         if (result == StagingMapResult::Renamable) {
           // when write to a buffer that is gpu-readonly
           auto next_name = staging->allocate(coherent_seq_id);
@@ -261,8 +276,17 @@ public:
           return S_OK;
         }
         if (MapFlags & D3D11_MAP_FLAG_DO_NOT_WAIT) {
+          /* ml1246: the pending copy may sit in the unflushed seq, and a caller
+           * spinning on DO_NOT_WAIT would then never see the resource go idle */
+          if (rename_refused)
+            Flush();
           return DXGI_ERROR_WAS_STILL_DRAWING;
         }
+        /* ml1254: is the work this read waits for still unsubmitted (recorded
+         * in the chunk being built), or already on the GPU? */
+        const bool read_wait = (MapType & D3D11_MAP_READ) != 0;
+        const uint64_t ready_seq = staging->readableAfterSeq();
+        const bool unsubmitted = read_wait && ready_seq >= current_seq_id;
         // even it's in a while loop
         // only the first flush will have effect
         // and the following calls are essentially no-op
@@ -274,12 +298,26 @@ public:
         auto t1 = clock::now();
         statistics.sync_count++;
         statistics.sync_interval += (t1 - t0);
+        {
+          const uint64_t ns = std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count();
+          g_perf.map_waits.fetch_add(1, std::memory_order_relaxed);
+          g_perf.map_wait_ns.fetch_add(ns, std::memory_order_relaxed);
+          if (unsubmitted)
+            g_perf.map_waits_unsubmitted.fetch_add(1, std::memory_order_relaxed);
+          static uint32_t detail_n;
+          if (++detail_n <= 6)
+            ERR("[readback] ml1254 blocking ", read_wait ? "READ" : "WRITE", " map #", detail_n, ": ",
+                staging->length, " B staging (row ", staging->bytesPerRow, " B), ready after seq ", ready_seq,
+                ", recording seq ", current_seq_id, ", GPU done through ", coherent_seq_id,
+                unsubmitted ? " -- work NOT yet submitted" : "", ", waited ",
+                std::chrono::duration<double, std::milli>(t1 - t0).count(), " ms");
+        }
         current_seq_id = cmd_queue.CurrentSeqId();
         coherent_seq_id = cmd_queue.CoherentSeqId();
       };
     };
     if (pMappedResource == nullptr) {
-      UNIMPLEMENTED("map-on-default: map");
+      UNIMPLEMENTED("unimplemented USAGE_DEFAULT resource mapping");
     }
     return E_INVALIDARG;
   }
@@ -306,9 +344,6 @@ public:
   void
   STDMETHODCALLTYPE
   Begin(ID3D11Asynchronous *pAsync) override {
-    if (unlikely(!pAsync))
-      return;
-
     std::lock_guard<d3d11_device_mutex> lock(mutex);
 
     // in theory pAsync could be any of them: { Query, Predicate, Counter }.
@@ -322,9 +357,10 @@ public:
       break;
     case D3D11_QUERY_OCCLUSION:
     case D3D11_QUERY_OCCLUSION_PREDICATE: {
-      if (auto query = static_cast<MTLD3D11OcclusionQuery *>(pAsync)->Begin())
-        EmitST([query = Rc(query)](ArgumentEncodingContext &enc) mutable {
-          enc.beginVisibilityResultQuery(std::move(query));
+      auto query = static_cast<IMTLD3DOcclusionQuery *>(pAsync);
+      if (query->Begin())
+        EmitST([query_ = query->__query()](ArgumentEncodingContext &enc) mutable {
+          enc.beginVisibilityResultQuery(std::move(query_));
         });
       break;
     }
@@ -342,14 +378,12 @@ public:
   void
   STDMETHODCALLTYPE
   End(ID3D11Asynchronous *pAsync) override {
-    if (unlikely(!pAsync))
-      return;
-
     std::lock_guard<d3d11_device_mutex> lock(mutex);
 
     D3D11_QUERY_DESC desc;
     ((ID3D11Query *)pAsync)->GetDesc(&desc);
     switch (desc.Query) {
+    case D3D11_QUERY_TIMESTAMP:
     case D3D11_QUERY_TIMESTAMP_DISJOINT:
     case D3D11_QUERY_EVENT: {
       if (ctx_state.has_dirty_op_since_last_event) {
@@ -366,21 +400,12 @@ public:
       }
       break;
     }
-    case D3D11_QUERY_TIMESTAMP: {
-      if (auto query = static_cast<MTLD3D11TimestampQuery *>(pAsync)->End()) {
-        InvalidateCurrentPass(true);
-        EmitOP([query = Rc(query)](ArgumentEncodingContext &enc) mutable {
-          enc.sampleTimestamp(std::move(query));
-        });
-        promote_flush = true;
-      }
-      break;
-    }
     case D3D11_QUERY_OCCLUSION:
     case D3D11_QUERY_OCCLUSION_PREDICATE: {
-      if (auto query = static_cast<MTLD3D11OcclusionQuery *>(pAsync)->End())
-        EmitST([query = Rc(query)](ArgumentEncodingContext &enc) mutable {
-          enc.endVisibilityResultQuery(std::move(query));
+      auto query = static_cast<IMTLD3DOcclusionQuery *>(pAsync);
+      if (query->End())
+        EmitST([qeury_ = query->__query()](ArgumentEncodingContext &enc) mutable {
+          enc.endVisibilityResultQuery(std::move(qeury_));
         });
       promote_flush = true;
       break;
@@ -411,6 +436,7 @@ public:
     ((ID3D11Query *)pAsync)->GetDesc(&desc);
     switch (desc.Query) {
     case D3D11_QUERY_EVENT:
+    case D3D11_QUERY_TIMESTAMP:
     case D3D11_QUERY_TIMESTAMP_DISJOINT: {
       switch (static_cast<MTLD3D11EventQuery *>(pAsync)->CheckEventState(cmd_queue.SignaledEventSeqId())) {
       case EventState::Pending:
@@ -438,19 +464,18 @@ public:
     case D3D11_QUERY_OCCLUSION: {
       uint64_t null_data;
       uint64_t *data_ptr = pData ? (uint64_t *)pData : &null_data;
-      hr = static_cast<MTLD3D11OcclusionQuery *>(pAsync)->GetData(data_ptr);
+      hr = ((IMTLD3DOcclusionQuery *)pAsync)->GetData(data_ptr);
       break;
     }
     case D3D11_QUERY_OCCLUSION_PREDICATE: {
       BOOL null_data;
       BOOL *data_ptr = pData ? (BOOL *)pData : &null_data;
-      hr = static_cast<MTLD3D11OcclusionQuery *>(pAsync)->GetData(data_ptr);
+      hr = ((IMTLD3DOcclusionQuery *)pAsync)->GetData(data_ptr);
       break;
     }
     case D3D11_QUERY_TIMESTAMP: {
-      uint64_t null_data;
-      uint64_t *data_ptr = pData ? (uint64_t *)pData : &null_data;
-      hr = static_cast<MTLD3D11TimestampQuery *>(pAsync)->GetData(data_ptr);
+      if (pData)
+        *static_cast<UINT64 *>(pData) = 0;
       break;
     }
     case D3D11_QUERY_TIMESTAMP_DISJOINT: {
@@ -469,6 +494,12 @@ public:
       ERR("Unknown query type ", desc.Query);
       return E_FAIL;
     }
+    if (hr == S_FALSE)   /* ml1254 */
+      (desc.Query == D3D11_QUERY_EVENT || desc.Query == D3D11_QUERY_TIMESTAMP ||
+               desc.Query == D3D11_QUERY_TIMESTAMP_DISJOINT
+           ? g_perf.polls_event
+           : g_perf.polls_other)
+          .fetch_add(1, std::memory_order_relaxed);
     if (hr == S_FALSE && (GetDataFlags & D3D11_ASYNC_GETDATA_DONOTFLUSH) == 0) {
       cmd_queue.CurrentFrameStatistics().event_stall++;
       Flush();
@@ -479,27 +510,17 @@ public:
   void
   STDMETHODCALLTYPE
   Flush() override {
-    Flush1(D3D11_CONTEXT_TYPE_ALL, NULL);
-  }
-
-  void
-  STDMETHODCALLTYPE
-  Flush1(D3D11_CONTEXT_TYPE Type, HANDLE hEvent) override {
     std::lock_guard<d3d11_device_mutex> lock(mutex);
 
-    if (ctx_state.has_dirty_op_since_last_event || promote_flush) {
-      InvalidateCurrentPass(true);
-      Commit();
+    if (!ctx_state.has_dirty_op_since_last_event && !promote_flush) {
+      return;
     }
-    if (hEvent) {
-      auto shared_event_listener = cmd_queue.GetSharedEventListener();
-      MTLSharedEvent_setWin32EventAtValue(
-          cmd_queue.event, shared_event_listener, hEvent, cmd_queue.GetCurrentEventSeqId()
-      );
-    }
+    promote_flush = true;
+    InvalidateCurrentPass();
   }
 
   void PrepareFlush() override {
+    DrainRefills();   /* ml1256: finished off-thread refills go out with this frame */
     InvalidateCurrentPass(true);
   }
 
@@ -518,14 +539,10 @@ public:
     auto query_list = AllocateCommandData<Rc<VisibilityResultQuery>>(cmdlist->visibility_query_count);
     for (const auto &[query, index] : cmdlist->issued_visibility_query) {
       query_list[index] = new VisibilityResultQuery();
-      query->DoDeferredQuery(query_list[index].ptr());
+      query->DoDeferredQuery(query_list[index]);
     }
 
     for (const auto &query : cmdlist->issued_event_query) {
-      End(query.ptr());
-    }
-
-    for (const auto &query : cmdlist->issued_timestamp_query) {
       End(query.ptr());
     }
 
@@ -551,9 +568,9 @@ public:
 
     EmitOP([cmdlist = std::move(cmdlist), query_list = std::move(query_list)](ArgumentEncodingContext &enc) {
       // Finished command list should clean up the encoding context
-      enc.pushDeferredVisibilityQueries(query_list.data());
+      enc.pushDeferredVisibilityQuerys(query_list.data());
       cmdlist->Execute(enc);
-      enc.popDeferredVisibilityQueries();
+      enc.popDeferredVisibilityQuerys();
     });
 
     if (RestoreContextState)
@@ -622,12 +639,14 @@ public:
   }
 
 private:
-  std::vector<Com<MTLD3D11OcclusionQuery>> pending_occlusion_queries;
+  std::vector<Com<IMTLD3DOcclusionQuery>> pending_occlusion_queries;
   CommandQueue &cmd_queue;
   ContextInternalState ctx_state;
   std::atomic<uint32_t> refcount = 0;
   D3D11Multithread d3dmt_;
   bool ignore_map_flag_no_wait_;
+  uint64_t staging_rename_budget_;
+  uint64_t staging_rename_refusals_ = 0;
 };
 
 std::unique_ptr<MTLD3D11DeviceContextBase>

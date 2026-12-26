@@ -11,6 +11,12 @@ constexpr size_t kResourceInitializerCpuCommandHeapSize = 0x100000; // 1MB
 constexpr size_t kResourceInitializerGpuUploadHeapSize = 0x2000000; // 32MB
 constexpr size_t kResourceInitializerGpuUploadHeapAlignment = 256;
 constexpr size_t kResourceInitializerChunks = 2;
+/* ml1243: commit the pending uploads once this many upload-heap bytes have
+ * piled up since the last flush. Otherwise only CommitCurrentChunk flushes, and
+ * a title that creates its textures without presenting (Hollow Knight's load)
+ * keeps every upload block pinned -- 960MB on A15, where BC decodes to RGBA8 at
+ * 4x -- until the first frame commits it all at once and jetsam fires. */
+constexpr size_t kResourceInitializerFlushThreshold = 0x4000000; // 64MB
 
 static_assert(kResourceInitializerChunks > 1);
 
@@ -118,11 +124,13 @@ private:
 
   uint64_t current_seq_id_ = 1;
   uint64_t cached_coherent_seq_id = 0;
+  size_t upload_bytes_since_flush_ = 0; /* ml1243 */
   WMT::Device device_;
   WMT::Reference<WMT::CommandQueue> upload_queue_;
   WMT::Reference<WMT::SharedEvent> upload_queue_event_;
   WMT::Reference<WMT::Buffer> zero_buffer_;
   size_t zero_buffer_size_ = 0;
+  uint64_t zero_buffer_census_ = 0; /* ml1490: bytes the census holds for zero_buffer_ */
   dxmt::mutex mutex_;
 
   void *cpu_command_heap;
@@ -139,5 +147,27 @@ private:
 
   AllocationRefTracking ref_tracker;
 };
+
+/* ml743: the BC decoder is shared with the streamed-upload path.
+ *
+ * A15 cannot sample BC, so remap_unsupported_bc() creates these textures with
+ * an uncompressed physical format. Creation-time uploads decode here; uploads
+ * that arrive later through UpdateSubresource had no decode at all and wrote
+ * raw block bytes into an RGBA8 texture -- full width at quarter height, which
+ * is what the striped, vertically squashed artwork looked like. A UE4 title
+ * creates almost every BC texture empty and streams it (3,760 updates against
+ * 13 creation-time uploads), so that path is the normal one, not the exception.
+ *
+ * kind: 1=BC1 2=BC2 3=BC3 4=BC4u 5=BC5u 7=BC7 14=BC4s 15=BC5s, 0 = not decodable. */
+int bc_decode_kind(enum WMTPixelFormat f);
+uint32_t bc_decode_texel_size(int kind);
+void bc_decode_image(const uint8_t *src, size_t src_pitch, uint8_t *dst, uint32_t width,
+                     uint32_t height, int kind);
+/* ml1256: decode AND 2x2 box-filter in one pass -- each 4x4 block becomes 2x2
+ * texels of a tightly packed (width/2) x (height/2) image. width and height
+ * must be multiples of 4. Rounding matches the lost-level refill filter:
+ * unsigned (a+b+c+d+2)/4, signed kinds (14/15) truncated toward zero. */
+void bc_decode_image_half(const uint8_t *src, size_t src_pitch, uint8_t *dst, uint32_t width,
+                          uint32_t height, int kind);
 
 } // namespace dxmt

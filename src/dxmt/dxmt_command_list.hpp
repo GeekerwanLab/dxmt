@@ -32,10 +32,10 @@ private:
   F func;
 };
 
-template <typename context> class EmptyCommand final : public CommandBase<context> {
+template <typename context> class EmtpyCommand final : public CommandBase<context> {
 public:
   void invoke(context &ctx) final{/* nop */};
-  ~EmptyCommand() noexcept = default;
+  ~EmtpyCommand() noexcept = default;
 };
 
 template <typename value_t> struct LinkedListNode {
@@ -47,7 +47,7 @@ template <typename value_t> struct LinkedListNode {
 
 template <typename Context> class CommandList {
 
-  impl::EmptyCommand<Context> empty;
+  impl::EmtpyCommand<Context> empty;
   impl::CommandBase<Context> *list_end;
 
 public:
@@ -86,6 +86,12 @@ public:
     move.empty.next = nullptr;
     move.list_end = nullptr;
     return *this;
+  }
+
+  /* MADEIRA (ml1175): nothing emitted since the last reset. */
+  bool
+  isEmpty() const {
+    return empty.next == nullptr;
   }
 
   template <CommandWithContext<Context> Fn>

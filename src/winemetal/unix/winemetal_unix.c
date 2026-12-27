@@ -1617,8 +1617,8 @@ _MTLDevice_newBuffer(void *obj) {
             static unsigned long tagn;
             if (++tagn <= 32)
               fprintf(stderr, "[wmt-remote] ml816 shadow RECOVERED by tagged mmap: %zu bytes "
-                              "options 0x%x at %p (calloc failed) -- range placement, not "
-                              "exhaustion\n", want, bi->options, m);
+                              "options 0x%llx at %p (calloc failed) -- range placement, not "
+                              "exhaustion\n", want, (unsigned long long)bi->options, m);
           }
         }
         if (!shadow) {
@@ -1631,11 +1631,11 @@ _MTLDevice_newBuffer(void *obj) {
            * is a buffer the app writes through its MAPPED pointer, because there
            * is then nothing to diff and nothing to send. That case is reported
              * above; this buffer never takes a mapped pointer (see ml804). */
-          fprintf(stderr, "[wmt-remote] shadow alloc FAILED: %llu bytes, options 0x%x, "
+          fprintf(stderr, "[wmt-remote] shadow alloc FAILED: %llu bytes, options 0x%llx, "
                           "errno %d (%s). ml804: KEEPING the buffer registered shadowless -- "
                           "explicit updateContents upload directly; only writes through a "
                           "MAPPED pointer would be lost, and this allocation takes none\n",
-                  (unsigned long long)bi->length, bi->options, errno, strerror(errno));
+                  (unsigned long long)bi->length, (unsigned long long)bi->options, errno, strerror(errno));
           /* ml804: KEEP the buffer. Register it shadowless and upload directly.
            *
            * ml803 released the host buffer and returned handle 0 on the theory

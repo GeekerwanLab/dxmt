@@ -913,7 +913,7 @@ static void wmtr_flush_buffers(void) {
                 wmtr_flush_seen ? 100.0 * wmtr_flush_sent / wmtr_flush_seen : 0.0,
                 wmtr_batches_packed, wmtr_batches_dropped);
         fprintf(stderr, "[wmt-remote] ml820 lifetime: pool-released=%lu | readback downloads=%lu %lu MB "
-                        "failed=%lu dropped=%lu | registry live=%u\n", wmtr_pool_released,
+                        "failed=%lu dropped=%lu | registry live=%lu\n", wmtr_pool_released,
                 wmtr_rb_downloads, wmtr_rb_bytes >> 20, wmtr_rb_failed, wmtr_rb_dropped, wmtr_bufs_live);
         fprintf(stderr, "[wmt-remote] ml822 batching=%s (flush uploads + pool releases only) | "
                         "upload msgs=%lu carrying %lu ranges (%.1f per msg) | "

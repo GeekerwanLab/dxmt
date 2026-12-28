@@ -2261,6 +2261,10 @@ _MTLDevice_newLibrary(void *obj) {
  * DXMT D3D11/D3D9 (op 42 / auto-activation on first PSO creation). */
 #include "DeckPipelineArchive.h"
 
+__attribute__((visibility("hidden"))) void gladios_metal_pressure_begin(int enabled) {
+  deck_arch_pressure_begin(enabled);
+}
+
 static int madeira_arch_name(const char *dir) {
   int ok = deck_arch_global_set_dir(dir);
   if (ok && !wmtr_enabled() && deck_arch_env_bool("MADEIRA_ARCH_ASYNC_WARMUP", 1)) {
@@ -4182,14 +4186,25 @@ static void madeira_made_note(unsigned n) {
     bcd_frame_made_push_n(n);
 }
 
-static inline void madeira_log_present_cadence(const char *path, double after) {
+/* Only the opt-in desktop session installs a callback. The filter consumes
+ * a hidden guest sample, including its normal pause gate. */
+typedef int (*DeckTraceFilter)(void *);
+static _Atomic(DeckTraceFilter) g_deck_trace_filter;
+__attribute__((visibility("hidden"))) void deck_trace_set_filter(DeckTraceFilter filter) {
+  atomic_store_explicit(&g_deck_trace_filter, filter, memory_order_release);
+}
+
+static inline void deck_log_present_surface(const char *path, double after, void *source) {
   uint64_t n = atomic_fetch_add_explicit(&g_madeira_present_count, 1, memory_order_relaxed) + 1;
   {   /* madeira-bcd frame ring (tools/patch-winemetal-frame-ring.py): when this Present happened, for the HUD and the session summary */
     extern void bcd_frame_ring_push(void) __attribute__((weak_import));
     if (madeira_made_next_take())   /* madeira-bcd frames made: a frame frame generation made (op 31), not the game's */
       madeira_made_note(1);
-    else if (bcd_frame_ring_push)
-      bcd_frame_ring_push();
+    else if (bcd_frame_ring_push) {
+      DeckTraceFilter filter = atomic_load_explicit(&g_deck_trace_filter, memory_order_acquire);
+      if (!filter || !source || !filter(source))
+        bcd_frame_ring_push();
+    }
   }
   /* iOS-Madeira quiet mode: counter always ticks (FPS overlay reads it);
    * only the log line is suppressed. At RAW rates this line fires 100+
@@ -4245,6 +4260,11 @@ static inline void madeira_log_present_cadence(const char *path, double after) {
     last_wait_us = cur_wait_us; last_req_us = cur_req_us;
     last_wc = cur_wc; last_wt = cur_wt; last_rq = cur_rq;
   }
+}
+
+/* VT workers and frame generation report without borrowing a post-submit drawable. */
+static inline void madeira_log_present_cadence(const char *path, double after) {
+  deck_log_present_surface(path, after, NULL);
 }
 
 /* iOS-Madeira 2026-05-18: exposed for SwiftUI FPS overlay. Reads the
@@ -5923,7 +5943,7 @@ static void madeira_pfx_after_commit(id<MTLCommandBuffer> cb) {
     if (out && px->_mode == 1) {
       id<CAMetalDrawable> d = madeira_pfx_resolve(out, px);
       if (d) {
-        madeira_log_present_cadence("presentDrawableAfterMinDuration", px->_after);
+        deck_log_present_surface("presentDrawableAfterMinDuration", px->_after, (void *)d);
         [out presentDrawable:d afterMinimumDuration:px->_after];
       }
       madeira_pfx_commit(out);
@@ -7019,10 +7039,10 @@ _MTLCommandBuffer_presentDrawable(void *obj) {
      * for the next vblank with no minimum duration, so the cap is the
      * limiter's and the only quantisation left is the panel's own. */
     ios_frame_limiter(madeira_present_limit_to(mode == 3 ? (1.0 / 30.0) : mode == 4 ? (1.0 / 40.0) : (1.0 / 60.0)));
-    madeira_log_present_cadence(mode == 3 ? "presentLimited30" : mode == 4 ? "presentLimited40" : "presentLimited60", 0.0);
+    deck_log_present_surface(mode == 3 ? "presentLimited30" : mode == 4 ? "presentLimited40" : "presentLimited60", 0.0, (void *)params->arg);
     [(id<MTLCommandBuffer>)params->handle presentDrawable:(id<MTLDrawable>)params->arg];
   } else if (mode == 1) {
-    madeira_log_present_cadence("presentDrawable60", 0.0);
+    deck_log_present_surface("presentDrawable60", 0.0, (void *)params->arg);
     [(id<MTLCommandBuffer>)params->handle presentDrawable:(id<MTLDrawable>)params->arg
                                      afterMinimumDuration:(1.0 / 60.0)];
   } else if (mode == 3) {
@@ -7030,22 +7050,22 @@ _MTLCommandBuffer_presentDrawable(void *obj) {
      * as the mode-1 60fps cap just above -- afterMinimumDuration holds the
      * drawable on THIS present path, so this is a genuine cap independent
      * of whatever CADisplayLink/ProMotionIntent is doing on the Swift side. */
-    madeira_log_present_cadence("presentDrawable30", 0.0);
+    deck_log_present_surface("presentDrawable30", 0.0, (void *)params->arg);
     [(id<MTLCommandBuffer>)params->handle presentDrawable:(id<MTLDrawable>)params->arg
                                      afterMinimumDuration:(1.0 / 30.0)];
   } else if (mode == 4) {
     /* The same at 40: the drawable pool gives back-pressure, so the game
      * itself runs at the cap. */
-    madeira_log_present_cadence("presentDrawable40", 0.0);
+    deck_log_present_surface("presentDrawable40", 0.0, (void *)params->arg);
     [(id<MTLCommandBuffer>)params->handle presentDrawable:(id<MTLDrawable>)params->arg
                                      afterMinimumDuration:(1.0 / 40.0)];
   } else if (mode == 2) {
     /* Frame-skip gating lives in _MetalLayer_nextDrawable (nil return);
      * only real, ≥18ms-spaced frames reach here. */
-    madeira_log_present_cadence("presentRaw", 0.0);
+    deck_log_present_surface("presentRaw", 0.0, (void *)params->arg);
     [(id<MTLCommandBuffer>)params->handle presentDrawable:(id<MTLDrawable>)params->arg];
   } else {
-    madeira_log_present_cadence("presentDrawable", 0.0);
+    deck_log_present_surface("presentDrawable", 0.0, (void *)params->arg);
     [(id<MTLCommandBuffer>)params->handle presentDrawable:(id<MTLDrawable>)params->arg];
   }
   return STATUS_SUCCESS;
@@ -7058,7 +7078,7 @@ _MTLCommandBuffer_presentDrawableAfterMinimumDuration(void *obj) {
     madeira_pfx_defer((id<MTLCommandBuffer>)params->handle, (MadeiraPFXDrawable *)params->arg0, 1, params->arg1);
     return STATUS_SUCCESS;
   }
-  madeira_log_present_cadence("presentDrawableAfterMinDuration", params->arg1);
+  deck_log_present_surface("presentDrawableAfterMinDuration", params->arg1, (void *)params->arg0);
   madeira_gt_note_present(params->handle);   /* madeira-bcd: gpu trace */
   [(id<MTLCommandBuffer>)params->handle presentDrawable:(id<MTLDrawable>)params->arg0
                                    afterMinimumDuration:params->arg1];
@@ -7460,7 +7480,7 @@ _MetalLayer_nextDrawable(void *obj) {
       params->ret = 0;
       if (madeira_frame_hooks_on())
         ios_frame_encode_present(1);   /* ml1050: a frame that reaches no glass */
-      madeira_log_present_cadence("presentSkipped", 0.0);
+      deck_log_present_surface("presentSkipped", 0.0, (void *)params->handle);
       return STATUS_SUCCESS;
     }
     last_acquire = now;

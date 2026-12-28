@@ -241,24 +241,27 @@ static int deck_arch_env_bool(const char *name, int def) {
   return strcmp(s, "0") != 0;
 }
 
-static uint64_t deck_arch_phys_footprint_bytes(void) {
+/* TASK_VM_INFO rev4 returns the same headroom as os_proc_available_memory()
+ * alongside the footprint. Keep an absent field distinct from zero headroom. */
+static uint64_t deck_arch_read_footprint(uint64_t *remaining) {
   task_vm_info_data_t info;
   mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
-  if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count) != KERN_SUCCESS)
+  if (remaining) *remaining = UINT64_MAX;
+  if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count) != KERN_SUCCESS ||
+      count < TASK_VM_INFO_REV1_COUNT)
     return 0;
+  if (remaining && count >= TASK_VM_INFO_REV4_COUNT) *remaining = info.limit_bytes_remaining;
   return (uint64_t)info.phys_footprint;
 }
 
-static uint64_t deck_arch_phys_footprint_mb(void) {
-  return deck_arch_phys_footprint_bytes() >> 20;
+static uint64_t deck_arch_phys_footprint_bytes(void) {
+  return deck_arch_read_footprint(NULL);
 }
 
 /* Memory pressure tiers (default thresholds in MiB: 5500 / 6200 / 6800).
  * Supports env overrides for deterministic unit tests. */
-static uint32_t deck_arch_pressure_level(uint64_t *out_phys_mb) {
-  uint64_t mb = deck_arch_phys_footprint_mb();
+static uint32_t deck_arch_fixed_pressure(uint64_t mb) {
   const char *ov = getenv("MADEIRA_MEM_PRESSURE_OVERRIDE");
-  if (out_phys_mb) *out_phys_mb = mb;
   if (ov && *ov && ov[0] >= '0' && ov[0] <= '3' && ov[1] == '\0')
     return (uint32_t)(ov[0] - '0');
   {
@@ -270,6 +273,89 @@ static uint32_t deck_arch_pressure_level(uint64_t *out_phys_mb) {
     if (mb > l1) return 1u;
   }
   return 0u;
+}
+
+/* One snapshot for archive workers and op 40. The notification tier is still
+ * merged by the caller on every op 40, even between samples. */
+struct deck_arch_pressure_sample {
+  uint64_t ns, confirmed_ns, mb, limit;
+  uint32_t tier;
+};
+static os_unfair_lock g_deck_pressure_lock = OS_UNFAIR_LOCK_INIT;
+static _Atomic int g_deck_pressure_enabled;
+static struct deck_arch_pressure_sample g_deck_pressure_sample;
+
+/* The host publishes the new game's choice only after both config paths
+ * are ready. A late archive worker must not cache the previous game's file. */
+static void deck_arch_pressure_begin(int enabled) {
+  os_unfair_lock_lock(&g_deck_pressure_lock);
+  g_deck_pressure_sample = (struct deck_arch_pressure_sample){0};
+  atomic_store_explicit(&g_deck_pressure_enabled, !!enabled, memory_order_release);
+  os_unfair_lock_unlock(&g_deck_pressure_lock);
+}
+
+/* Opt-in for constrained processes. Only tighten the existing tiers when
+ * the reported limit is plausible. Zero alone cannot distinguish a missing
+ * limit from exhaustion. Keep a recent confirmed ceiling at exhaustion. */
+static uint64_t deck_arch_pressure_limit(uint64_t foot, uint64_t left, uint64_t now,
+                                         struct deck_arch_pressure_sample prev) {
+  const uint64_t max = 8192ull << 20;
+  if (!foot || foot > max || left > max - foot) return 0;
+  if (!left)
+    return prev.limit && foot >= prev.limit && now - prev.confirmed_ns <= 1000000000ull ? prev.limit : 0;
+  return foot + left >= (4096ull << 20) ? foot + left : 0;
+}
+
+static uint32_t deck_arch_live_pressure(uint64_t *out_phys_mb) {
+  uint64_t mb = deck_arch_phys_footprint_bytes() >> 20;
+  if (out_phys_mb) *out_phys_mb = mb;
+  return deck_arch_fixed_pressure(mb);
+}
+
+static uint32_t deck_arch_pressure_level(uint64_t *out_phys_mb) {
+  if (atomic_load_explicit(&g_deck_pressure_enabled, memory_order_acquire) == 0)
+    return deck_arch_live_pressure(out_phys_mb);
+
+  const char *ov = getenv("MADEIRA_MEM_PRESSURE_OVERRIDE");
+  int manual = (ov && ov[0] >= '0' && ov[0] <= '3' && ov[1] == '\0') ||
+               deck_arch_env_u64("MADEIRA_MEM_PRESSURE_L1_MB", 0, 1, 1048576) ||
+               deck_arch_env_u64("MADEIRA_MEM_PRESSURE_L2_MB", 0, 1, 1048576) ||
+               deck_arch_env_u64("MADEIRA_MEM_PRESSURE_L3_MB", 0, 1, 1048576);
+  os_unfair_lock_lock(&g_deck_pressure_lock);
+  int enabled = atomic_load_explicit(&g_deck_pressure_enabled, memory_order_relaxed);
+  if (!enabled || manual) {
+    g_deck_pressure_sample = (struct deck_arch_pressure_sample){0};
+    os_unfair_lock_unlock(&g_deck_pressure_lock);
+    return deck_arch_live_pressure(out_phys_mb);
+  }
+
+  uint64_t now = deck_arch_now_ns();
+  struct deck_arch_pressure_sample prev = g_deck_pressure_sample, cur = prev;
+  uint64_t left = 0;
+  if (!prev.ns || now - prev.ns >= 100000000ull) {
+    uint64_t foot = deck_arch_read_footprint(&left);
+    cur.ns = now;
+    cur.mb = foot >> 20;
+    cur.limit = deck_arch_pressure_limit(foot, left, now, prev);
+    if (cur.limit && left) cur.confirmed_ns = now;
+    cur.tier = deck_arch_fixed_pressure(cur.mb);
+    /* Enter at 1/6, 1/12 and 1/24 of the limit remaining. Recover
+     * 128 MiB more before backing off to avoid repeated pool trims. */
+    while (cur.limit && cur.tier < 3) {
+      uint64_t threshold = cur.limit / (6u << cur.tier);
+      if (prev.limit && prev.tier > cur.tier) threshold += 128ull << 20;
+      if (left > threshold) break;
+      ++cur.tier;
+    }
+    g_deck_pressure_sample = cur;
+  }
+  os_unfair_lock_unlock(&g_deck_pressure_lock);
+
+  if (!prev.ns || cur.tier != prev.tier || !!cur.limit != !!prev.limit)
+    fprintf(stderr, "[wmt] adaptive-gpu-pressure fp=%llu left=%llu limit=%llu MiB tier=%u%s\n",
+            cur.mb, cur.limit ? left >> 20 : 0ull, cur.limit >> 20, cur.tier, cur.limit ? "" : " fixed");
+  if (out_phys_mb) *out_phys_mb = cur.mb;
+  return cur.tier;
 }
 
 /* Mirrors dxmt/src/winemetal/unix/cache.c madeira_cache_salt() so Metal 4 and
@@ -2547,7 +2633,7 @@ static void deck_arch_global_auto_init_if_needed(void) {
 }
 
 /* Handle MadeiraCtl op 40..43.
- *   op 40: real-time phys_footprint (MiB -> ptr) + pressure tier 0..3 (-> len); ret=1
+ *   op 40: phys_footprint (MiB -> ptr) + pressure tier 0..3 (-> len); opt-in 100 ms cache; ret=1
  *   op 41: force flush pending archive chunks + malloc_zone_pressure_relief; len=chunks, ret=1
  *   op 42: auto-initialize persistent archive directory for DXMT (ptr=0,len=0 or explicit dir); ret=1/0
  *   op 43: query runtime status & stats (writes struct deck_archive_stats if ptr && len>=64,

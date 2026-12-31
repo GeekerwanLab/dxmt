@@ -325,7 +325,13 @@ CommandQueue::PollMemoryPressure(bool force) {
     DynamicBuffer::setPressureTier(tier);
     DynamicLinearTexture::setPressureTier(tier);
     if (tier >= opt::MemoryPressureTier::Warn) {
+#if defined(DXMT_IOS) && defined(_WIN64)
+      // Only an unchanged, non-forced warning is a maintenance pass.
+      // Entering Warn and every Critical/Terminal event trim immediately.
+      TrimMemory(tier, !force && tier == opt::MemoryPressureTier::Warn && prev == tier);
+#else
       TrimMemory(tier);
+#endif
     } else if (prev != tier) {
       if (auto cb = g_refill_trim_cb.load(std::memory_order_acquire))
         cb(static_cast<uint8_t>(tier));
@@ -334,7 +340,11 @@ CommandQueue::PollMemoryPressure(bool force) {
 }
 
 void
+#if defined(DXMT_IOS) && defined(_WIN64)
+CommandQueue::TrimMemory(opt::MemoryPressureTier tier, bool repeat_warn) {
+#else
 CommandQueue::TrimMemory(opt::MemoryPressureTier tier) {
+#endif
   if (tier < opt::MemoryPressureTier::Warn)
     return;
   const uint64_t coherent = cpu_coherent.signaledValue();
@@ -345,7 +355,11 @@ CommandQueue::TrimMemory(opt::MemoryPressureTier tier) {
   argbuf_allocator.trim_blocks(coherent, tier);
   reftracker_storage_allocator.trim_blocks(coherent, tier);
   initializer.trimMemory(tier);
+#if defined(DXMT_IOS) && defined(_WIN64)
+  DynamicBuffer::trimAll(coherent, tier, repeat_warn);
+#else
   DynamicBuffer::trimAll(coherent, tier);
+#endif
   DynamicLinearTexture::trimAll(coherent, tier);
   RenamableTexturePool::trimAll(coherent, tier);
   StagingResource::trimAllIdle(coherent, g_staging_budget_bytes.load(std::memory_order_relaxed), tier);

@@ -105,7 +105,14 @@ public:
     structured = pDesc->MiscFlags & D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
     allow_raw_view = pDesc->MiscFlags & D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS;
     if (!(desc.BindFlags & kD3D11OuputBindFlags)) {
+#if defined(DXMT_IOS) && defined(_WIN64)
+      const bool plain_constant = pDesc->Usage == D3D11_USAGE_DEFAULT &&
+                                  pDesc->BindFlags == D3D11_BIND_CONSTANT_BUFFER &&
+                                  !pDesc->MiscFlags && !pDesc->CPUAccessFlags;
+      dynamic_ = new DynamicBuffer(buffer_.ptr(), flags, plain_constant);
+#else
       dynamic_ = new DynamicBuffer(buffer_.ptr(), flags);
+#endif
     }
   }
 

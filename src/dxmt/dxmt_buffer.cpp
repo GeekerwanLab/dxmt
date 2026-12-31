@@ -30,12 +30,27 @@ BufferAllocation::DirectSharedBufferUpdateEnabled() noexcept {
   return enabled;
 }
 
+#if defined(DXMT_IOS) && defined(_WIN64)
+BufferAllocation::BufferAllocation(WMT::Device device, const WMTBufferInfo &info, Flags<BufferAllocationFlag> flags,
+                                   uint32_t managed_slices) :
+#else
 BufferAllocation::BufferAllocation(WMT::Device device, const WMTBufferInfo &info, Flags<BufferAllocationFlag> flags) :
+#endif
     info_(info),
     flags_(flags) {
   // (sub)allocate a minimum of 256B buffer so that texture can be created
   info_.length = std::max(info_.length, 256ull);
   suballocation_size_ = info_.length;
+#if defined(DXMT_IOS) && defined(_WIN64)
+  // DEFAULT constant buffers use the same offset machinery as the DYNAMIC
+  // path. Keep the original storage flags and a 256-byte aligned stride.
+  if (managed_slices > 1 && managed_slices <= opt::DynamicReuseWindow::sliceCapacity(info_.length) &&
+      flags_ == Flags<BufferAllocationFlag>(BufferAllocationFlag::GpuManaged)) {
+    suballocation_size_ = opt::DynamicReuseWindow::sliceStride(info_.length);
+    suballocation_count_ = managed_slices;
+    info_.length = suballocation_size_ * managed_slices;
+  }
+#endif
   if (flags_.test(BufferAllocationFlag::SuballocateFromOnePage) && suballocation_size_ <= DXMT_PAGE_SIZE) {
     suballocation_size_ = align(info_.length, 16);
     suballocation_count_ = DXMT_PAGE_SIZE / suballocation_size_;
@@ -46,6 +61,21 @@ BufferAllocation::BufferAllocation(WMT::Device device, const WMTBufferInfo &info
     info_.memory.set(placed_buffer);
   }
   obj_ = device.newBuffer(info_);
+#if defined(DXMT_IOS) && defined(_WIN64)
+  if (managed_slices > 1 && suballocation_count_ > 1) {
+    if (obj_ == nullptr) {
+      // A larger allocation may fail even if one logical buffer still fits.
+      // Restore the original descriptor and offsets before trying it once.
+      opt::DynamicReuseWindow::fallbacks.fetch_add(1, std::memory_order_relaxed);
+      info_ = info;
+      suballocation_count_ = 1;
+      suballocation_size_ = info_.length;
+      obj_ = device.newBuffer(info_);
+    } else {
+      opt::DynamicReuseWindow::pages.fetch_add(1, std::memory_order_relaxed);
+    }
+  }
+#endif
   g_live_bufalloc.created.fetch_add(1, std::memory_order_relaxed);   /* ml684 */
   census_bytes_ = info_.length;                            /* ml677 */
   census_storage_ = ((uint32_t)info_.options >> 4) & 3;    /* ml678 storage mode */
@@ -164,7 +194,11 @@ Buffer::createView(BufferViewDescriptor const &descriptor) {
 }
 
 Rc<BufferAllocation>
+#if defined(DXMT_IOS) && defined(_WIN64)
+Buffer::allocate(Flags<BufferAllocationFlag> flags, const char *site, uint32_t managed_slices) {
+#else
 Buffer::allocate(Flags<BufferAllocationFlag> flags, const char *site) {
+#endif
   WMTResourceOptions options = WMTResourceStorageModeShared;
   if (flags.test(BufferAllocationFlag::GpuReadonly)) {
     options |= WMTResourceHazardTrackingModeUntracked;
@@ -212,7 +246,11 @@ Buffer::allocate(Flags<BufferAllocationFlag> flags, const char *site) {
   info.length = length_;
   info.options = options;
   {
+#if defined(DXMT_IOS) && defined(_WIN64)
+    auto *ba = new BufferAllocation(device_, info, flags, managed_slices);
+#else
     auto *ba = new BufferAllocation(device_, info, flags);
+#endif
     ba->census_site_ = site;                       /* ml683 */
     buf_site_add((uint64_t)(uintptr_t)site, ba->census_bytes_);
     return ba;

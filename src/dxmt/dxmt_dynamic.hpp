@@ -2,6 +2,9 @@
 #include "dxmt_buffer.hpp"
 #include "dxmt_opt_policy.hpp"
 #include "dxmt_texture.hpp"
+#if defined(DXMT_IOS) && defined(_WIN64)
+#include "DeckDynamicReuse.hpp"
+#endif
 #include <deque>
 #include <vector>
 
@@ -25,7 +28,11 @@ public:
   void recycle(uint64_t current_seq_id, Rc<BufferAllocation> &&allocation);
   uint32_t nextSuballocation();
   size_t trim(uint64_t coherent_seq_id, opt::MemoryPressureTier pressure);
+#if defined(DXMT_IOS) && defined(_WIN64)
+  static size_t trimAll(uint64_t coherent_seq_id, opt::MemoryPressureTier pressure, bool repeat_warn = false);
+#else
   static size_t trimAll(uint64_t coherent_seq_id, opt::MemoryPressureTier pressure);
+#endif
   static void setPressureTier(opt::MemoryPressureTier pressure);
   static opt::MemoryPressureTier currentPressureTier();
 
@@ -46,7 +53,11 @@ public:
     return name_->mappedMemory(name_suballocation_);
   }
 
+#if defined(DXMT_IOS) && defined(_WIN64)
+  DynamicBuffer(Buffer *buffer, Flags<BufferAllocationFlag> flags, bool plain_constant = false);
+#else
   DynamicBuffer(Buffer *buffer, Flags<BufferAllocationFlag> flags);
+#endif
 
   struct QueueEntry {
     Rc<BufferAllocation> allocation;
@@ -70,11 +81,27 @@ public:
   uint32_t census_id_ = 0;      /* ml681: index into the per-instance stats */
 private:
   dxmt::mutex mutex_;
+#if defined(DXMT_IOS) && defined(_WIN64)
+  const uint32_t requested_slices_, keep_override_;
+  opt::DynamicReuseWindow reuse_;
+#endif
   Rc<BufferAllocation> name_;
   uint32_t name_suballocation_ = 0;
+#if defined(DXMT_IOS) && defined(_WIN64)
+  // A deferred list may release its last reference on the encoding thread.
+  // The immediate context checks ownership on its lock-free append path.
+  std::atomic<bool> owned_by_command_list_{false};
+#else
   bool owned_by_command_list_ = false;
+#endif
   bool trimmed_last_ = false;      /* ml685: trim-regret latch */
+#if defined(DXMT_IOS) && defined(_WIN64)
+  using Pass = opt::DynamicReuseWindow::Pass;
+  size_t trimLocked(uint64_t coherent_seq_id, opt::MemoryPressureTier pressure,
+                    std::vector<Rc<BufferAllocation>> &out, Pass pass = Pass::Forced);
+#else
   size_t trimLocked(uint64_t coherent_seq_id, opt::MemoryPressureTier pressure, std::vector<Rc<BufferAllocation>> &out);
+#endif
 };
 
 class DynamicLinearTexture {

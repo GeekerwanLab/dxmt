@@ -5,6 +5,9 @@
 #include "dxmt_residency.hpp"
 #include "dxmt_allocation.hpp"
 #include "dxmt_opt_policy.hpp"
+#if defined(DXMT_IOS) && defined(_WIN64)
+#include "DeckDynamicReuse.hpp"
+#endif
 #include "rc/util_rc_ptr.hpp"
 #include "thread.hpp"
 #include "util_flags.hpp"
@@ -106,6 +109,11 @@ public:
 
   void
   updateContents(uint64_t offset, const void *data, uint64_t length, uint32_t suballocation = 0) noexcept {
+#if defined(DXMT_IOS) && defined(_WIN64)
+    // Separate actual writes to nonzero slots from physical FIFO hits.
+    if (suballocation && flags_.test(BufferAllocationFlag::GpuManaged))
+      opt::DynamicReuseWindow::subwrites.fetch_add(1, std::memory_order_relaxed);
+#endif
     constexpr bool is_ios =
 #ifdef DXMT_IOS
         true;
@@ -129,7 +137,12 @@ public:
   EncoderDepKey depkey;
 
 private:
+#if defined(DXMT_IOS) && defined(_WIN64)
+  BufferAllocation(WMT::Device device, const WMTBufferInfo &info, Flags<BufferAllocationFlag> flags,
+                   uint32_t managed_slices = 1);
+#else
   BufferAllocation(WMT::Device device, const WMTBufferInfo &info, Flags<BufferAllocationFlag> flags);
+#endif
   ~BufferAllocation();
 
   BufferAllocation(const BufferAllocation &) = delete;
@@ -165,7 +178,12 @@ public:
    * addresses -- nearest-symbol resolved 998MB to a pipeline constructor,
    * which makes no sense. An explicit literal at each call site removes the
    * guesswork entirely. */
+#if defined(DXMT_IOS) && defined(_WIN64)
+  Rc<BufferAllocation> allocate(Flags<BufferAllocationFlag> flags, const char *site = "?",
+                                uint32_t managed_slices = 1);
+#else
   Rc<BufferAllocation> allocate(Flags<BufferAllocationFlag> flags, const char *site = "?");
+#endif
 
   Rc<BufferAllocation> rename(Rc<BufferAllocation> &&newAllocation);
 

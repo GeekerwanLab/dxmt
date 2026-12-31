@@ -1,4 +1,7 @@
 #include "dxmt_mem_census.hpp"
+#if defined(DXMT_IOS) && defined(_WIN64)
+#include "DeckDynamicReuse.hpp"
+#endif
 #include "log/log.hpp"
 #include "util_madeira_switch.hpp"
 #include <chrono>
@@ -282,6 +285,14 @@ mem_census_report(const char *why) {
         " | seq current=", g_mem_census.dyn_seq_current.load(),
         " coherent=", g_mem_census.dyn_seq_coherent.load(),
         " lag-max=", g_mem_census.dyn_seq_lag_max.load());
+#if defined(DXMT_IOS) && defined(_WIN64)
+    // Cheap pressure poll deltas remain available without per-draw tracing.
+    // A nonzero-slice write is never counted as a FIFO hit.
+    using Reuse = opt::DynamicReuseWindow;
+    ERR("[dyn-slices] pages=", Reuse::pages.load(), " subwrites=", Reuse::subwrites.load(),
+        " fallback=", Reuse::fallbacks.load(), " normal=", Reuse::polls[0].load(),
+        " warn=", Reuse::polls[1].load(), " critical=", Reuse::polls[2].load(), " terminal=", Reuse::polls[3].load());
+#endif
   }
 }
 

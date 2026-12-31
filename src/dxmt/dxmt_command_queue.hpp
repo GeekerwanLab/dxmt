@@ -206,7 +206,11 @@ private:
   void AccountGpuTime(obj_handle_t cmdbuf, uint64_t seq_id, uint64_t frame, bool device_error);   /* ml1254 */
   void RefreshRingHeadroom(bool force);
   void PollMemoryPressure(bool force);
+#if defined(DXMT_IOS) && defined(_WIN64)
+  void TrimMemory(opt::MemoryPressureTier tier, bool repeat_warn = false);
+#else
   void TrimMemory(opt::MemoryPressureTier tier);
+#endif
   std::atomic<uint8_t> last_pressure_tier_{0};
   std::atomic<bool> pending_cpu_cmd_trim_{false};
   std::atomic<uint64_t> pressure_poll_ticks_{0};
